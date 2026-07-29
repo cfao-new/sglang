@@ -12,9 +12,14 @@ import triton.language as tl
 from sglang.jit_kernel.deepseek_v4 import topk_transform_512, topk_transform_512_v2
 from sglang.srt.environ import envs
 
-import tilelang  # noqa: E402
+try:  # [FORK-GUARD tilelang-optional] see patches/sglang_update/patch_tilelang_optional.py
+    import tilelang  # noqa: E402
 
-tilelang.set_log_level("ERROR")  # suppress TMA cp.async rewrites on SM_86
+    tilelang.set_log_level("ERROR")  # suppress TMA cp.async rewrites on SM_86
+except ImportError:
+    # tilelang is the indexer kernel only below sm_89 (Ampere). On sm_90 the deep_gemm
+    # path is used and tilelang is never called, so a missing package must not be fatal.
+    tilelang = None
 from sglang.srt.layers.deep_gemm_wrapper.configurer import DEEPGEMM_CAPS
 from sglang.srt.layers.attention.compressed.metadata import (
     PagedCoreMetadata,
@@ -775,6 +780,8 @@ class C4IndexerBackend:
             and "SGLANG_FP8_PAGED_MQA_LOGITS_TORCH" not in os.environ
             and not _has_dg_caps
             and _cc >= (8, 9)  # tilelang FP8 MMA requires SM>=89; SM_86 lacks it
+            # [FORK-GUARD tilelang-optional] never auto-route to an absent module
+            and tilelang is not None
         )
 
         seq_lens_2d = True
