@@ -2284,9 +2284,16 @@ class SharedFullContext:
         for _sn, (_shape, _dtype, _device) in self._raw_weight_shapes.items():
             _cur = getattr(self.gpu_layer, _sn, None)
             if _cur is None or _cur.shape != _shape or _cur.dtype != _dtype:
+                # [FORK-FIX param-requires-grad] torch.nn.Parameter defaults to
+                # requires_grad=True, which torch rejects for non-float/complex dtypes.
+                # Our compressed-tensors int4 experts are packed into int32, so the
+                # upstream (#62) form raises "Only Tensors of floating point and complex
+                # dtype can require gradients" at cuda-graph capture. Inference weights
+                # never need grad, so this is correct for the fp8 path too.
                 setattr(self.gpu_layer, _sn,
                         torch.nn.Parameter(
-                            torch.empty(_shape, dtype=_dtype, device=_device)))
+                            torch.empty(_shape, dtype=_dtype, device=_device),
+                            requires_grad=False))
     def load(self, layer_idx, wrapper, original_layer=None, gpu_experts_mask=None,
              logical_to_gpu_index=None):
         """Load weights from disk to GPU via shared memory.
