@@ -509,6 +509,8 @@ class DeepseekV2MoE(nn.Module):
         )
 
         self.use_grouped_topk = config.n_group > config.topk_group
+        if getattr(config, "architectures", None) and config.architectures[0] == "GlmMoeDsaForCausalLM":
+            self.use_grouped_topk = True  # route via biased_grouped_topk (DeepSeek-V3.2-proven), n_group=1
 
         if self.is_hash:
             # Hash decision is computed by `_compute_is_hash` (overridable by
@@ -573,13 +575,19 @@ class DeepseekV2MoE(nn.Module):
                     else {}
                 ),
             )
-            is_packed_weight = hasattr(
-                self.shared_experts.gate_up_proj.quant_method, "quant_config"
-            ) and self.shared_experts.gate_up_proj.quant_method.quant_config.get_name() in {
-                "awq",
-                "awq_marlin",
-                "moe_wna16",
-            }
+            # [INT8NE] a CT-w8a16-packed module has weight_packed, not .weight ->
+            # treat missing .weight as packed (prod bf16 keeps the original flow).
+            is_packed_weight = not hasattr(
+                self.shared_experts.gate_up_proj, "weight"
+            ) or (
+                hasattr(self.shared_experts.gate_up_proj.quant_method, "quant_config")
+                and self.shared_experts.gate_up_proj.quant_method.quant_config.get_name()
+                in {
+                    "awq",
+                    "awq_marlin",
+                    "moe_wna16",
+                }
+            )
             self.shared_experts_is_int8 = (
                 not is_packed_weight
                 and self.shared_experts.gate_up_proj.weight.dtype == torch.int8
@@ -2283,10 +2291,11 @@ class DeepseekV2AttentionMLA(nn.Module, DeepseekMHAForwardMixin):
                         self.w_vc.to(torch.bfloat16) * self.w_scale,
                     )
 
-            if self.o_proj.weight.dtype == torch.uint8:
+            _o_w = getattr(self.o_proj, "weight", None)  # [INT8NE] packed o_proj has no .weight
+            if _o_w is not None and _o_w.dtype == torch.uint8:
                 attn_bmm_output = attn_bmm_output.transpose(0, 1)
                 attn_bmm_output = fused_flatten_mxfp4_quant(attn_bmm_output)
-            elif self.o_proj.weight.dtype == torch.float8_e4m3fn:
+            elif _o_w is not None and _o_w.dtype == torch.float8_e4m3fn:
                 attn_bmm_output = attn_bmm_output.transpose(0, 1)
                 attn_bmm_output = fused_flatten_fp8_group_quant(
                     attn_bmm_output, group_size=128, dtype_quant=torch.float8_e4m3fn
@@ -3241,6 +3250,38 @@ class DeepseekV2ForCausalLM(nn.Module, DeepseekV2WeightLoaderMixin):
             }
         )
         self.capture_aux_hidden_states = False
+        # [DSPARK-SERVE] Phase-5 serving arm (KT_DSPARK_SERVE=1): capture target aux hiddens at
+        # layer outputs [8,23,39,55,70]; the observer consumes aux in forward (returns None).
+        # Env unset => no behavior change. Mirrors the hdump/shadow arming.
+        try:
+            from sglang.srt.dspark_serve import DSPARK_SERVE as _dspark_serve
+            self._dspark_serve = _dspark_serve
+            if _dspark_serve.enabled:
+                self.capture_aux_hidden_states = True
+                self.model.layers_to_capture = list(_dspark_serve.layers_to_capture_plus1)
+                print("[DSPARK-SERVE] ARMED layers_to_capture=%s"
+                      % (self.model.layers_to_capture,), flush=True)
+        except Exception as _dsserve_e:
+            print("[DSPARK-SERVE] arm skipped: %r" % (_dsserve_e,), flush=True)
+        # [DSPARK-HDUMP] env-gated (KT_DSPARK_HDUMP=1) aux-hidden capture at target layer
+        # outputs [8,23,39,55,70] for DSpark draft training. Env unset => no behavior change.
+        from sglang.srt.dspark_hdump import DSPARK_HDUMP as _dspark_hdump
+        self._dspark_hdump = _dspark_hdump
+        if _dspark_hdump.enabled:
+            self.capture_aux_hidden_states = True
+            self.model.layers_to_capture = list(_dspark_hdump.layers_to_capture_plus1)
+            print("[DSPARK-HDUMP] ARMED layers_to_capture=%s"
+                  % (self.model.layers_to_capture,), flush=True)
+
+        # [DSPARK-SHADOW] Phase-3/4 shadow observer (KT_DSPARK_SHADOW=1): arms the same
+        # aux capture; the observer consumes aux in forward. Env unset => no behavior change.
+        from sglang.srt.dspark_shadow import DSPARK_SHADOW as _dspark_shadow
+        self._dspark_shadow = _dspark_shadow
+        if _dspark_shadow.enabled:
+            self.capture_aux_hidden_states = True
+            self.model.layers_to_capture = list(_dspark_shadow.layers_to_capture_plus1)
+            print("[DSPARK-SHADOW] ARMED layers_to_capture=%s"
+                  % (self.model.layers_to_capture,), flush=True)
 
         self.nsa_enable_prefill_cp = is_nsa_enable_prefill_cp()
         if self.nsa_enable_prefill_cp:
@@ -3388,6 +3429,30 @@ class DeepseekV2ForCausalLM(nn.Module, DeepseekV2WeightLoaderMixin):
         aux_hidden_states = None
         if self.capture_aux_hidden_states:
             hidden_states, aux_hidden_states = hidden_states
+        # [DSPARK-SERVE] serving observer — stashes the eager verify aux for the ngram worker's
+        # on_verify, consumes aux (returns None) so downstream is byte-identical. Runs BEFORE the
+        # shadow/hdump hooks (both inert unless their own env is set).
+        _dspark_serve = getattr(self, "_dspark_serve", None)
+        if _dspark_serve is not None and _dspark_serve.enabled:
+            aux_hidden_states = _dspark_serve.on_forward(
+                input_ids, forward_batch, aux_hidden_states, hidden_states
+            )
+        # [DSPARK-HDUMP] dump per-token target hiddens (non-spec bs=1 decode only), then pass
+        # aux=None downstream so the serving path is identical to an unpatched boot. hidden_states
+        # here is the FINAL post-norm output feeding logits_processor -> recorded as slice 6 (F6).
+        # [DSPARK-SHADOW] shadow drafting observer — reads aux + the committed-token stream,
+        # runs the DSpark draft, consumes aux (returns None) so downstream is unchanged.
+        # Must run BEFORE the hdump consumer so it sees the real aux tensors.
+        _dspark_shadow = getattr(self, "_dspark_shadow", None)
+        if _dspark_shadow is not None and _dspark_shadow.enabled:
+            aux_hidden_states = _dspark_shadow.on_forward(
+                input_ids, forward_batch, aux_hidden_states, hidden_states
+            )
+        _dspark_hdump = getattr(self, "_dspark_hdump", None)
+        if _dspark_hdump is not None and _dspark_hdump.enabled:
+            aux_hidden_states = _dspark_hdump.on_forward(
+                input_ids, forward_batch, aux_hidden_states, hidden_states
+            )
 
         if self.pp_group.is_last_rank:
             return self.logits_processor(

@@ -1218,7 +1218,58 @@ class Scheduler(
             and len(self.result_queue) > 0
         )
 
-        return disable_overlap_for_batch or need_grammar_sync
+        # KT fork patch (NGRAM V2 port): disable overlap for the FIRST decode after a
+        # prefill/extend under NGRAM spec_v2. The overlap event loop normally processes
+        # the previous batch's result AFTER launching the next batch's forward. For the
+        # first decode after prefill this means the spec verify forward runs BEFORE the
+        # prefill result resolves req.output_ids (so output_ids is still empty). NGRAM has
+        # no draft model (unlike EAGLE V2, whose _draft_extend_for_prefill consumes the
+        # prefill token into the draft model), so the n-gram lookup + verify both see
+        # prompt-only context and re-predict the prefill token T0 -> T0 is emitted by both
+        # the prefill result AND the first verify bonus -> every output is doubled
+        # ("391" -> "39391"). Fix: process the prefill result (append T0 to output_ids)
+        # BEFORE the first verify forward, by disabling overlap for this one batch.
+        # Subsequent decodes overlap normally since output_ids is then populated.
+        # KT fork patch (NGRAM V2 port): disable overlap for the FIRST decode after a
+        # prefill/extend under NGRAM spec_v2. The overlap event loop normally processes
+        # the previous batch's result AFTER launching the next batch's forward. For the
+        # first decode after prefill this means the spec verify forward runs BEFORE the
+        # prefill result resolves req.output_ids (so output_ids is still empty). NGRAM has
+        # no draft model (unlike EAGLE V2, whose _draft_extend_for_prefill consumes the
+        # prefill token into the draft model), so the n-gram lookup + verify both see
+        # prompt-only context and re-predict the prefill token T0 -> T0 is emitted by both
+        # the prefill result AND the first verify bonus -> every output is doubled
+        # ("391" -> "39391"). Fix: process the prefill result (append T0 to output_ids)
+        # BEFORE the first verify forward, by disabling overlap for this one batch.
+        # Subsequent decodes overlap normally since output_ids is then populated.
+        #
+        # NOTE: we CANNOT use last_batch.forward_mode.is_extend() as the signal here,
+        # because get_next_batch_to_run() merges the prefill batch into running_batch and
+        # calls running_batch.prepare_for_decode() (which flips forward_mode to DECODE)
+        # BEFORE is_disable_overlap_for_batch() runs. So last_batch.forward_mode is already
+        # DECODE by the time we inspect it. Instead, detect the first decode via
+        # decode_batch_idx == 0 (set by prepare_for_decode's over-alloc, which increments
+        # it; the first decode after prefill has decode_batch_idx == 0 at this point because
+        # the prefill result hasn't been processed yet to advance it... actually
+        # decode_batch_idx is incremented in _ngram_prepare_decode_over_alloc). The robust
+        # signal is: any req in the batch has empty output_ids (the prefill token T0 not
+        # yet appended). Use len(req.output_ids) == 0.
+        ngram_first_decode_after_prefill = (
+            batch
+            and batch.is_spec_v2
+            and batch.spec_algorithm.is_ngram()
+            and batch.forward_mode.is_decode()
+            and len(self.result_queue) > 0
+            and any(
+                (r.output_ids is None or len(r.output_ids) == 0)
+                for r in batch.reqs
+            )
+        )
+        return (
+            disable_overlap_for_batch
+            or need_grammar_sync
+            or ngram_first_decode_after_prefill
+        )
 
     def recv_limit_reached(self, num_recv_reqs: int) -> bool:
         if self.max_recv_per_poll < 0:

@@ -316,6 +316,22 @@ def add_output_logprobs_for_spec_v1(
     res: Union[EagleVerifyOutput, NgramVerifyInput],
     logits_output: Optional[LogitsProcessorOutput] = None,
 ):
+    # [F2-GUARD G2] a logprob request under spec V2 hit asserts here and KILLED the scheduler
+    # (client-triggerable DoS). Degrade to logprobs-absent instead of dying.
+    try:
+        return _f2_add_output_logprobs_for_spec_v1_inner(batch, res, logits_output)
+    except Exception as _g2e:  # noqa: BLE001
+        import logging as _g2log
+        _g2log.getLogger(__name__).warning(
+            "[F2-GUARD G2] add_output_logprobs_for_spec_v1 suppressed: %r", _g2e)
+        return None
+
+
+def _f2_add_output_logprobs_for_spec_v1_inner(
+    batch: ScheduleBatch,
+    res: Union[EagleVerifyOutput, NgramVerifyInput],
+    logits_output: Optional[LogitsProcessorOutput] = None,
+):
     # Extract args
     if logits_output is None:
         logits_output = res.logits_output

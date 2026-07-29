@@ -1979,16 +1979,126 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         assert not ret or self.spec_algorithm.supports_spec_v2()
         return ret
 
+    def _ngram_prepare_decode_over_alloc(self):
+        """NGRAM V2: over-allocate draft_token_num KV slots per req for the upcoming verify.
+
+        Mirrors EagleDraftInputV2Mixin.prepare_for_decode's over-allocation, sized to
+        draft_token_num (NGRAM linear breadth=1 commits per-turn; resolver advances
+        kv_committed_len by accept_lens <= draft_token_num). Runs on ScheduleBatch (has
+        tree_cache/req_to_token_pool) BEFORE get_model_worker_batch; the worker's
+        prepare_for_v2_verify then reads these slots out of req_to_token via
+        assign_extend_cache_locs_func (pure Triton, no tree_cache).
+        """
+        from sglang.srt.mem_cache.common import (
+            alloc_paged_token_slots_extend,
+            alloc_token_slots,
+            get_last_loc,
+        )
+        from sglang.srt.speculative.spec_utils import assign_req_to_token_pool_func
+
+        bs = len(self.reqs)
+        # ScheduleBatch does NOT carry speculative_num_draft_tokens (it's a ServerArgs field).
+        # self.spec_info may be None for NGRAM at prepare_for_decode time (the NgramVerifyInput
+        # is set later inside the worker's _prepare_for_speculative_decoding). Use the global
+        # server_args — same pattern the fork uses elsewhere (schedule_batch.py line 1844-1847).
+        from sglang.srt.server_args import get_global_server_args
+        draft_token_num = get_global_server_args().speculative_num_draft_tokens
+        page_size = self.token_to_kv_pool_allocator.page_size
+
+        cur_kv_lens_cpu = []
+        nxt_kv_lens_cpu = []
+        num_needed_tokens = 0
+        _seq_lens_cpu = self.seq_lens.tolist() if getattr(self, "seq_lens", None) is not None else [r.kv_committed_len for r in self.reqs]
+        for _i, r in enumerate(self.reqs):
+            # KT-fix M1 2026-07-11: the target verify reads req_to_token[seq_lens : seq_lens+dn],
+            # but seq_lens runs AHEAD of kv_committed_len (observed +1 steady state; more under
+            # continuous decode). The original sized the top-up to kv_committed_len+dn, so the
+            # last draft slot(s) at positions >= kv_committed_len+dn were UNallocated -> the verify
+            # read slot 0 -> the verify forward wrote draft KV into slot 0, clobbering real KV
+            # (F35 slot-0 aliasing / garble). Size to cover the verify read range + a
+            # continuous-decode margin: max(seq_lens, kv_committed) + 2*dn.
+            _want = max(int(_seq_lens_cpu[_i]), int(r.kv_committed_len)) + 2 * draft_token_num
+            x = max(0, _want - r.kv_allocated_len)
+            cur_kv_lens_cpu.append(r.kv_allocated_len)
+            nxt_kv_lens_cpu.append(r.kv_allocated_len + x)
+            num_needed_tokens += x
+            r.kv_allocated_len += x
+            r.decode_batch_idx += 1
+
+        if num_needed_tokens == 0:
+            return
+
+        cur_kv_lens_cpu = torch.tensor(cur_kv_lens_cpu, dtype=torch.int32, device="cpu")
+        nxt_kv_lens_cpu = torch.tensor(nxt_kv_lens_cpu, dtype=torch.int32, device="cpu")
+
+        if page_size == 1:
+            out_cache_loc = alloc_token_slots(self.tree_cache, num_needed_tokens)
+        else:
+            cur_kv_lens = cur_kv_lens_cpu.to(device=self.device)
+            nxt_kv_lens = nxt_kv_lens_cpu.to(device=self.device)
+            last_loc = get_last_loc(
+                self.req_to_token_pool.req_to_token,
+                self.req_pool_indices,
+                cur_kv_lens,
+            )
+            out_cache_loc = alloc_paged_token_slots_extend(
+                self.tree_cache,
+                cur_kv_lens,
+                cur_kv_lens_cpu,
+                nxt_kv_lens,
+                nxt_kv_lens_cpu,
+                last_loc,
+                num_needed_tokens,
+            )
+
+        assign_req_to_token_pool_func(
+            self.req_pool_indices,
+            self.req_to_token_pool.req_to_token,
+            cur_kv_lens_cpu.to(device=self.device),
+            nxt_kv_lens_cpu.to(device=self.device),
+            out_cache_loc,
+            bs,
+        )
+
+        try:
+            import sys as _kvs
+            _sl = self.seq_lens.tolist() if getattr(self, "seq_lens", None) is not None else None
+            _cl = [int(r.kv_committed_len) for r in self.reqs]
+            _al = [int(r.kv_allocated_len) for r in self.reqs]
+            _m = f"[NGKV-OVERALLOC] seq_lens={_sl} kv_committed={_cl} kv_allocated={_al} dn={draft_token_num} num_needed={num_needed_tokens} ocl={out_cache_loc[:8].tolist()}"
+            print(_m, file=_kvs.stderr, flush=True); open("/tmp/ngkv_probe.txt","a").write(_m+"\n")
+        except Exception as _e:
+            print(f"[NGKV-OVERALLOC] fail {_e}", file=__import__("sys").stderr, flush=True)
+
     def prepare_for_decode(self):
         self.forward_mode = ForwardMode.DECODE
         bs = len(self.reqs)
 
-        if self.is_spec_v2:
+        # KT SPEC-BYPASS (2026-07-13): batches larger than KT_SPEC_MAX_BS skip spec
+        # entirely and run the M0-proven plain decode path (bs>1 verify replay is
+        # crash-prone; bs>1 eager verify is 2.5x below the aggregate floor).
+        _spec_bs_ok = bs <= int(__import__("os").environ.get("KT_SPEC_MAX_BS", "999")) or any(
+            getattr(_r, "_kt_ever_spec", False) for _r in self.reqs
+        )
+        if self.is_spec_v2 and _spec_bs_ok:
             # TODO(spec-v2): all spec v2 should go through this path
-            draft_input: EagleDraftInput = self.spec_info
-            draft_input.prepare_for_decode(self)
+            if self.spec_algorithm.is_ngram():
+                # KT fork patch (NGRAM V2 port): NGRAM has no draft model, so there
+                # is no EagleDraftInput.prepare_for_decode to call. BUT the target
+                # verify pass needs draft_token_num KV slots per req allocated at
+                # positions [seq_lens, seq_lens + draft_token_num) BEFORE
+                # get_model_worker_batch converts this ScheduleBatch (the worker's
+                # prepare_for_v2_verify reads them out of req_to_token via
+                # assign_extend_cache_locs_func; it has no tree_cache). Mirror
+                # EagleDraftInputV2Mixin.prepare_for_decode's over-allocation, sized
+                # to draft_token_num per req (NGRAM commits per-turn; the overlap
+                # resolver advances kv_committed_len by accept_lens <= draft_token_num).
+                self._ngram_prepare_decode_over_alloc()
+            else:
+                draft_input: EagleDraftInput = self.spec_info
+                draft_input.prepare_for_decode(self)
 
-        if not self.spec_algorithm.is_none():
+        if not self.spec_algorithm.is_none() and _spec_bs_ok:
             # if spec decoding is used, the decode batch is prepared inside
             # `forward_batch_speculative_generation` after running draft models.
             return

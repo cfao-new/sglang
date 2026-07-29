@@ -6,6 +6,8 @@ from functools import wraps
 from typing import Optional
 
 import psutil
+import os
+
 import torch
 
 from sglang.jit_kernel.hicache import (
@@ -1236,3 +1238,61 @@ class NSATokenToKVPoolHost(MLATokenToKVPoolHost):
         self._backup_indexer_from_device_all_layer(
             device_pool, host_indices, device_indices, io_backend
         )
+
+    # ---- [NSA-L3-V2] L3 storage page format including DSA indexer K ----
+    # Env-gated (KT_NSA_L3_V2=1). Page layout: [MLA KV bytes][layer0 idx][...][layerN idx]
+    # MLA bytes first => a dense/MLA reader of a v2 file still gets valid KV.
+    # Requires a FRESH store dir: old 5,750,784 B files short-read under v2
+    # (handled as a miss by the HiCacheFile.get OSError catch).
+    def _nsa_l3_v2_enabled(self) -> bool:
+        return (
+            os.environ.get("KT_NSA_L3_V2", "0") == "1"
+            and self.layout == "page_first_direct"
+        )
+
+    def _kv_page_bytes(self) -> int:
+        return self.layer_num * self.page_size * self.kv_cache_dim * self.dtype.itemsize
+
+    def _indexer_page_bytes(self) -> int:
+        row = self.index_k_with_scale_buffer[0][0]
+        return row.numel() * row.element_size()
+
+    def get_data_page(self, index, flat: bool = True) -> torch.Tensor:
+        if not self._nsa_l3_v2_enabled() or not flat:
+            return super().get_data_page(index, flat)
+        kv_flat = super().get_data_page(index, flat=True).view(torch.uint8)
+        page_index = index // self.page_size
+        parts = [kv_flat]
+        for l in range(self.layer_num):
+            parts.append(
+                self.index_k_with_scale_buffer[l][page_index].view(torch.uint8).flatten()
+            )
+        return torch.cat(parts)
+
+    def get_dummy_flat_data_page(self) -> torch.Tensor:
+        if not self._nsa_l3_v2_enabled():
+            return super().get_dummy_flat_data_page()
+        total = self._kv_page_bytes() + self.layer_num * self._indexer_page_bytes()
+        return torch.zeros(
+            total, dtype=torch.uint8, device=self.device, pin_memory=self.pin_memory
+        )
+
+    def set_from_flat_data_page(self, index: int, data_page: torch.Tensor) -> None:
+        if not self._nsa_l3_v2_enabled():
+            return super().set_from_flat_data_page(index, data_page)
+        kv_bytes = self._kv_page_bytes()
+        idx_bytes = self._indexer_page_bytes()
+        expected = kv_bytes + self.layer_num * idx_bytes
+        u8 = data_page.view(torch.uint8).flatten()
+        if u8.numel() != expected:
+            raise ValueError(
+                f"[NSA-L3-V2] bad flat page size {u8.numel()} != {expected}"
+            )
+        super().set_from_flat_data_page(index, u8[:kv_bytes].view(self.dtype))
+        page_index = index // self.page_size
+        off = kv_bytes
+        for l in range(self.layer_num):
+            self.index_k_with_scale_buffer[l][page_index].view(torch.uint8).copy_(
+                u8[off : off + idx_bytes]
+            )
+            off += idx_bytes

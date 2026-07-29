@@ -754,12 +754,26 @@ class EAGLEWorkerV2(BaseSpecWorker):
             ).cpu()
 
         # Run target verify batch in the main compute stream (GPU compute)
-        forward_batch_output = self.target_worker.forward_batch_generation(
-            model_worker_batch=None,
-            forward_batch=verify_forward_batch,
-            is_verify=True,
-            skip_attn_backend_init=True,
-        )
+        # KT-fix 2026-07-14 (BSGATE-2-EAGLE, mirrors ngram_worker.py BSGATE-2): when gated
+        # eager (can_run_cuda_graph=False), model_runner._forward_raw independently re-decides
+        # can_run_graph=True and calls graph_runner.replay(skip_attn_backend_init=True) WITHOUT
+        # a preceding replay_prepare -> AttributeError 'raw_num_token'. Swap graph_runner out
+        # for this forward so _forward_raw runs eager. Restored in finally.
+        _vg_mr = self.target_worker.model_runner
+        _vg_swap = (not can_run_cuda_graph) and (_vg_mr.graph_runner is not None)
+        _vg_saved = _vg_mr.graph_runner
+        if _vg_swap:
+            _vg_mr.graph_runner = None
+        try:
+            forward_batch_output = self.target_worker.forward_batch_generation(
+                model_worker_batch=None,
+                forward_batch=verify_forward_batch,
+                is_verify=True,
+                skip_attn_backend_init=True,
+            )
+        finally:
+            if _vg_swap:
+                _vg_mr.graph_runner = _vg_saved
         logits_output = forward_batch_output.logits_output
 
         # Generate vocab mask for constrained decoding

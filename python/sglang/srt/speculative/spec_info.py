@@ -47,7 +47,7 @@ class SpeculativeAlgorithm(Enum):
         return self == SpeculativeAlgorithm.NGRAM
 
     def supports_spec_v2(self) -> bool:
-        return self.is_eagle() or self.is_standalone()
+        return self.is_eagle() or self.is_standalone() or self.is_ngram()
 
     def create_worker(
         self, server_args: ServerArgs
@@ -93,11 +93,11 @@ class SpeculativeAlgorithm(Enum):
 
             return StandaloneWorker
         elif self.is_ngram():
-            if enable_overlap:
-                raise ValueError(
-                    f"Speculative algorithm {self.name} does not support overlap worker creation."
-                )
-
+            # KT fork patch (NGRAM V2 port): return the V2-capable NGRAMWorker
+            # unconditionally. It reads server_args.disable_overlap_schedule itself
+            # to pick the overlap (V2) vs legacy (V1) verify path. The historical
+            # `raise ValueError(... does not support overlap)` is removed because the
+            # V2 port now supports overlap (mirrors EAGLEWorkerV2).
             from sglang.srt.speculative.ngram_worker import NGRAMWorker
 
             return NGRAMWorker

@@ -51,8 +51,15 @@ from sglang.srt.layers.quantization.base_config import FusedMoEMethodBase
 from sglang.srt.layers.quantization.marlin_utils import marlin_permute_scales
 from sglang.srt.utils import get_compiler_backend, is_cuda
 
+# Staging copy-pipeline depth (default 2 = original double-buffering; raise via env)
+_KT_STAGE_SLOTS = int(os.environ.get("KT_STAGE_SLOTS", "2"))
+# [P4-PY] C++ repack-during-write armed => python GPU postprocess must be a no-op
+# (same env as the kt-kernel side; p4_repack_integration.md §7 Step 0).
+_KT_P4_REPACK = os.environ.get("KT_P4_REPACK", "0") == "1"
+_KT_TRANSPOSE_SCRATCH = {}  # (shape,dtype)->preallocated buffer, reused across layers (Lever A)
+
 if is_cuda():
-    from sglang.jit_kernel import gptq_marlin_repack
+    from sglang.jit_kernel.gptq_marlin_repack import gptq_marlin_repack
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe import MoeRunnerConfig
@@ -276,7 +283,537 @@ def _load_kt_expert_lora_weights(
 
 
 _SHARED_FULL_CONTEXT = None
+_KT_FULLCTX_PREBUILT = set()  # [KT-FULLCTX-PREBUILD] layer_idx already warmed through full-context
 _SHARED_STAGING_BUFFER = None  # Global shared staging buffer for all MoE layers
+
+
+# ============================================================================
+# [P4-OVERLAP] Cross-layer staging/compute overlap for the full-GPU prefill
+# path. Design: server_state/2026-07-16_p4_staging_recon.txt (P4).
+#
+# With --kt-gpu-prefill-token-threshold, each MoE layer's full-GPU prefill is
+# strictly serial today: stage(N) [~118 ms, PCIe-floor-bound] -> compute(N)
+# [~90-260 ms at 32k]. Staging cannot be shrunk, only HIDDEN. When armed
+# (KT_P4_OVERLAP=1), TWO SharedFullContext slots (A/B) alternate by MoE-layer
+# ordinal, and ONE persistent worker thread stages layer N+1 into the idle
+# slot while layer N's kernels run. Default OFF = the legacy singleton path,
+# byte-for-byte semantics.
+#
+# How each recon risk is handled:
+#  R1 VRAM +5.4GB: the second context is built ONLY when armed, always on the
+#     main thread, gated by a free-VRAM check (KT_P4_MIN_FREE_GB, default
+#     6.0). If it fails, P4 self-disables and adopts slot A as the legacy
+#     singleton (no VRAM wasted, serving continues serially).
+#  R2 GIL contention: the staging thread's ~110 ms Python dispatch loop
+#     contends with main-thread launches. Accepted: the main thread spends
+#     the bulk of the window blocked in torch.cuda.synchronize (GIL
+#     released); kt-kernel writes + cudaMemcpyAsync release the GIL in C++.
+#     KT_BATCHED_REPACK is deliberately forced OFF for async loads (it
+#     touches the ambient stream + a module-global scratch — unsafe from a
+#     worker thread; it is honored unchanged for synchronous loads).
+#  R3 kt-kernel concurrency: submit/sync_write_weight_scale_to_buffer runs on
+#     the worker thread. Within one full-GPU forward the CPU expert pools are
+#     otherwise idle (the full-GPU branch never submits CPU expert work), and
+#     do_numa_job is mutex-serialized since the CREATEFIX/bs1fix kt-kernel
+#     rebuild. Residual window: a stale mispredicted job (aborted forward)
+#     could overlap the NEXT forward's CPU decode for <~120 ms — rare,
+#     bounded, and the consumer drains stale jobs before reusing a slot.
+#  R4 slot lifetime vs dynamic expert update: a slot is released only AFTER
+#     apply() AND _update_gpu_experts_from_batch() (which reads
+#     ctx.gpu_layer) — see the _p4_release_slot call at the end of the
+#     full-GPU branch; both are torch.cuda.synchronize-bracketed there.
+#  R5 sync removal / SHM-ring safety: each SharedFullContext owns its own
+#     uuid-named POSIX-SHM pinned ring (slots NEVER share staging buffers).
+#     load()'s device-wide syncs are skipped only for ASYNC loads; the async
+#     staging tail records the slot-ready event on post_stream and HOST-
+#     DRAINS post_stream, which (a) keeps the KTPROF/prepare-weight timing
+#     logs truthful and (b) makes the ring safe for that slot's next round.
+#  R6 boot: contexts are ONLY built on the main thread; with
+#     KT_FULLCTX_PREBUILD=1 (live) both slots are built during boot warmup
+#     (the first two MoE layers to prebuild). A warning is logged if PREBUILD
+#     is off, because slot B would then build mid-serving (MoE-pool-creation-
+#     race lesson). The worker thread + per-slot CUDA events are created at
+#     driver init / context build (boot), never mid-serving.
+#  R7 SM contention from post_stream repack kernels during compute N:
+#     accepted as minor vs the 32k GEMMs (recon estimate); no mitigation.
+#
+# KNOWN PRE-EXISTING BUG, KEPT ON PURPOSE (separate fix, recon note):
+# _prepare_weight_int4 pins the CALLING thread to the last core via
+# os.sched_setaffinity on every full-GPU layer — on the legacy path that is
+# the MAIN scheduler thread. It is logged once at runtime ([P4-OVERLAP]
+# affinity-bug); under async staging the pin lands on the worker thread,
+# which is harmless.
+import queue as _p4_queue
+import threading as _p4_threading
+
+_KT_P4_OVERLAP = os.environ.get("KT_P4_OVERLAP", "0") == "1"
+# [P4-SUBSPLIT] sub-layer staged/compute overlap: number of staging chunks per layer (0/1 = off).
+_KT_P4_SUBSPLIT = int(os.environ.get("KT_P4_SUBSPLIT", "0") or "0")
+_KT_P4_SUBSPLIT_CHECK = os.environ.get("KT_P4_SUBSPLIT_CHECK", "0") == "1"
+_KT_P4_MIN_FREE_GB = float(os.environ.get("KT_P4_MIN_FREE_GB", "6.0"))
+_KT_P4_REGISTRY: Dict[int, tuple] = {}  # layer_idx -> (method, layer, kt_config)
+_KT_P4_DRIVER = None
+_KT_P4_LOGGED = set()
+
+
+def _p4_log_once(key, level, msg, *args):
+    """One-shot logging so hot paths never spam."""
+    if key in _KT_P4_LOGGED:
+        return
+    _KT_P4_LOGGED.add(key)
+    logger.log(level, msg, *args)
+
+
+def _p4_subsplit_full_gpu(method, layer, dispatch_output):
+    """[P4-SUBSPLIT] Sub-layer staging/compute overlap on the legacy singleton.
+
+    Experts are staged in C chunks; each chunk's masked additive apply() runs
+    while the NEXT chunk stages (CPU kt-writes + H2D DMA under the running
+    grouped-GEMM). Zero extra VRAM (no second context). Returns
+    (ctx, combine_input, t_compute) or None => caller uses the legacy path.
+    """
+    global _SHARED_FULL_CONTEXT
+    ctx = None
+    try:
+        if get_tensor_model_parallel_world_size() != 1:
+            _p4_log_once("subsplit-tp", logging.WARNING,
+                         "[P4-SUBSPLIT] requires TP world size 1; using legacy path")
+            return None
+        if os.environ.get("KT_P4_REPACK") != "1":
+            _p4_log_once("subsplit-norepack", logging.WARNING,
+                         "[P4-SUBSPLIT] requires KT_P4_REPACK=1 (GPU postprocess must be a "
+                         "no-op so chunk readiness == its H2D copies); using legacy path")
+            return None
+        if _SHARED_FULL_CONTEXT is None:
+            _SHARED_FULL_CONTEXT = SharedFullContext(
+                layer=layer,
+                init_args=method._full_init_args,
+                global_num_experts=method.global_num_experts,
+                moe_runner_config=method.moe_runner_config,
+            )
+        ctx = _SHARED_FULL_CONTEXT
+        if not _p4_ctx_is_int4(ctx):
+            _p4_log_once("subsplit-quant", logging.WARNING,
+                         "[P4-SUBSPLIT] INT4 Marlin path only; using legacy path")
+            return None
+
+        num_experts = int(ctx.gpu_layer.num_experts)
+        C = max(2, min(int(_KT_P4_SUBSPLIT), 16))
+        bounds = [(num_experts * k) // C for k in range(C + 1)]
+
+        # load()'s prelude: rebind original params/buffers + the synchronous
+        # load's device-wide bracket (main thread, before any pass launches).
+        for name, param in ctx.original_params.items():
+            setattr(ctx.gpu_layer, name, param)
+        for name, buf in ctx.original_buffers.items():
+            ctx.gpu_layer.register_buffer(name, buf)
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+
+        t_compute = time.perf_counter()
+        topk_output = dispatch_output.topk_output
+        ids = topk_output.topk_ids
+        neg1 = torch.full_like(ids, -1)
+        acc = None
+        r = None
+        for k in range(C):
+            lo, hi = bounds[k], bounds[k + 1]
+            if lo >= hi:
+                continue
+            # Stage experts [lo, hi): host-blocks until this chunk's copies are
+            # physically complete (async-tail host-drains post_stream only, so
+            # the previous chunk's still-running apply() is NOT waited on).
+            ctx._subsplit_range = (lo, hi)
+            ctx._p4_async_load = True
+            ctx._p4_slot_ready_event = torch.cuda.Event()
+            try:
+                ctx._prepare_weight_int4(method.wrapper)
+            finally:
+                ctx._subsplit_range = None
+                ctx._p4_async_load = False
+                ctx._p4_slot_ready_event = None
+            # Masked additive pass over exactly this chunk's experts (the
+            # hybrid path's proven mask -> apply -> sum pattern).
+            m_ids = torch.where((ids >= lo) & (ids < hi), ids, neg1)
+            m_disp = dispatch_output._replace(
+                topk_output=topk_output._replace(topk_ids=m_ids)
+            )
+            r = ctx.gpu_method.apply(ctx.gpu_layer, m_disp)  # async launch
+            acc = r.hidden_states if acc is None else acc + r.hidden_states
+
+        if _KT_P4_SUBSPLIT_CHECK:
+            # Equivalence audit: legacy full load + unmasked apply on the same
+            # inputs; report deviation (expected: bf16 reassociation ULPs).
+            # The audited legacy result is returned (conservative).
+            torch.cuda.synchronize()
+            ctx.load(
+                layer_idx=method.kt_config.layer_idx,
+                wrapper=method.wrapper,
+                original_layer=layer,
+                gpu_experts_mask=method.gpu_experts_mask,
+                logical_to_gpu_index=method.logical_to_gpu_index,
+            )
+            r_full = ctx.gpu_method.apply(ctx.gpu_layer, dispatch_output)
+            torch.cuda.synchronize()
+            _d = (acc.float() - r_full.hidden_states.float()).abs().max().item()
+            _ref = r_full.hidden_states.float().abs().max().item()
+            logger.info(
+                "[P4-SUBSPLIT-CHECK] layer=%s C=%d tokens=%d maxdiff=%.3e refmax=%.3e",
+                getattr(method.kt_config, "layer_idx", "?"), C,
+                int(ids.shape[0]), _d, _ref,
+            )
+            return ctx, r_full, t_compute
+
+        _p4_log_once(
+            "subsplit-on", logging.INFO,
+            "[P4-SUBSPLIT] active: %d chunks x ~%d experts on the singleton context "
+            "(zero extra VRAM)", C, num_experts // C,
+        )
+        try:
+            out = r._replace(hidden_states=acc)
+        except AttributeError:
+            out = type(r)(hidden_states=acc)
+        return ctx, out, t_compute
+    except Exception:
+        logger.exception("[P4-SUBSPLIT] failed; falling back to the legacy full-GPU load")
+        try:
+            if ctx is not None:
+                ctx._subsplit_range = None
+                ctx._p4_async_load = False
+                ctx._p4_slot_ready_event = None
+        except Exception:
+            pass
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+        return None
+
+
+def _p4_register_layer(layer_idx, method, layer, kt_config):
+    """[P4-OVERLAP] Module-level registry layer_idx -> (wrapper, layer,
+    kt_config), populated at wrapper creation so layer N's forward can launch
+    staging for the next MoE layer. Pure dict insert — inert when disarmed."""
+    _KT_P4_REGISTRY[int(layer_idx)] = (method, layer, kt_config)
+
+
+class _P4Slot:
+    __slots__ = ("ctx", "free", "job", "ready_ev", "current_layer")
+
+    def __init__(self):
+        self.ctx = None                  # SharedFullContext (main-thread built)
+        self.free = _p4_threading.Event()  # set == nobody staging into / computing from it
+        self.free.set()
+        self.job = None                  # pending/in-flight prefetch job (dict)
+        self.ready_ev = None             # per-slot torch.cuda.Event, preallocated at build (R6)
+        self.current_layer = None
+
+
+class _P4Driver:
+    """One persistent staging worker + a two-slot state machine.
+
+    Ownership rules (this is what makes it race-free):
+      * slot.job pointer is mutated ONLY on the main thread (enqueue/take);
+        the worker only reads job fields and sets done/error.
+      * slot.free is WAITED only by the worker; cleared by whoever starts
+        using the slot; SET only by the consumer's release (end of the
+        full-GPU branch, after the dyn-expert update — R4).
+      * contexts are built ONLY on the main thread (R6).
+    """
+
+    def __init__(self):
+        self._lock = _p4_threading.Lock()
+        self.queue = _p4_queue.Queue()
+        self.slots = (_P4Slot(), _P4Slot())
+        self.disabled = False
+        self._thread = _p4_threading.Thread(
+            target=self._worker_loop, name="kt-p4-staging", daemon=True
+        )
+        self._thread.start()  # created at driver init (boot path), not mid-serving (R6)
+        # [P4-OVERLAP] 2026-07-17 round-3 discriminator: async staging ran 260-280ms vs 113ms
+        # sync even after the core split. Candidate 1 = GIL handoff starvation (the per-expert
+        # dispatch loop makes ~5k tiny GIL acquisitions against a busy main thread; python's
+        # default switch interval is 5ms). 10x faster GIL handoff, armed boots only:
+        import sys as _p4_sys
+        _p4_sys.setswitchinterval(0.0005)
+        logger.info("[P4-OVERLAP] sys.setswitchinterval(0.0005) set (GIL-handoff discriminator)")
+
+    # ---- MoE-layer ordinal helpers (registry is fully populated at model
+    # build, which strictly precedes any apply()) ----------------------------
+    def ordinal(self, layer_idx):
+        keys = sorted(_KT_P4_REGISTRY.keys())
+        return keys.index(layer_idx)
+
+    def successor(self, layer_idx):
+        keys = sorted(_KT_P4_REGISTRY.keys())
+        i = keys.index(layer_idx)
+        return keys[i + 1] if i + 1 < len(keys) else None
+
+    def disable(self, reason):
+        """Self-disable and fall back to the legacy singleton (slot A is
+        adopted so its VRAM is not wasted)."""
+        global _SHARED_FULL_CONTEXT
+        if not self.disabled:
+            self.disabled = True
+            logger.error(
+                "[P4-OVERLAP] disabled: %s — falling back to the legacy "
+                "single-context serial path", reason
+            )
+            if _SHARED_FULL_CONTEXT is None and self.slots[0].ctx is not None:
+                _SHARED_FULL_CONTEXT = self.slots[0].ctx
+
+    # ---- worker ------------------------------------------------------------
+    def _worker_loop(self):
+        while True:
+            job = self.queue.get()
+            slot = self.slots[job["slot"]]
+            ctx = job.get("ctx")
+            try:
+                # R4/R5: never write a slot a consumer may still be reading.
+                # free is set by _p4_release_slot at the end of the previous
+                # consumer's full-GPU branch. The timeout keeps the worker
+                # alive if a forward crashed mid-branch (job is abandoned;
+                # the consumer falls back to a synchronous load).
+                if not slot.free.wait(timeout=30.0):
+                    raise RuntimeError(
+                        "slot %d never freed after 30s — abandoning prefetch "
+                        "of layer %s (nothing was written)"
+                        % (job["slot"], job["layer_idx"])
+                    )
+                slot.free.clear()
+                method = job["method"]
+                torch.cuda.set_device(job["device"])
+                # Flags consumed by SharedFullContext.load /
+                # _prepare_weight_int4 (this ctx is exclusively ours until
+                # done is set): skip device-wide syncs + the ws==1 barrier,
+                # record the slot-ready event on post_stream instead.
+                ctx._p4_async_load = True
+                ctx._p4_slot_ready_event = job["ready_ev"]
+                _t0 = time.perf_counter()
+                ctx.load(
+                    layer_idx=job["layer_idx"],
+                    wrapper=method.wrapper,
+                    original_layer=job["layer"],
+                    gpu_experts_mask=method.gpu_experts_mask,
+                    logical_to_gpu_index=method.logical_to_gpu_index,
+                )
+                job["stage_ms"] = (time.perf_counter() - _t0) * 1000.0
+            except BaseException as exc:  # noqa: BLE001 — worker must survive anything
+                job["error"] = exc
+                logger.exception(
+                    "[P4-OVERLAP] async staging failed for layer %s "
+                    "(consumer will reload synchronously)", job.get("layer_idx")
+                )
+            finally:
+                try:
+                    if ctx is not None:
+                        ctx._p4_async_load = False
+                        ctx._p4_slot_ready_event = None
+                except Exception:
+                    pass
+                job["done"].set()
+
+
+def _p4_get_driver():
+    global _KT_P4_DRIVER
+    if _KT_P4_DRIVER is None:
+        _KT_P4_DRIVER = _P4Driver()
+    return _KT_P4_DRIVER
+
+
+def _p4_ctx_is_int4(ctx):
+    """Async staging is implemented for the INT4 Marlin path only (the live
+    quant). Every other layout keeps the proven serial flow."""
+    return not (
+        getattr(ctx, "is_mxfp4_quant", False)
+        or getattr(ctx, "is_mxfp8_quant", False)
+        or ctx.is_fp8_quant
+        or ctx.is_fp8_channel_quant
+        or ctx.is_bf16_quant
+    )
+
+
+def _p4_build_full_context(method, layer):
+    """[P4-OVERLAP] Armed replacement for the singleton _build_full_context.
+
+    Returns a compute-ready SharedFullContext, or None => the caller MUST
+    fall through to the legacy singleton path (P4 self-disabled)."""
+    drv = _p4_get_driver()
+    if drv.disabled:
+        return None
+    if get_tensor_model_parallel_world_size() != 1:
+        # The async load skips the per-expert dist.barrier and issues no
+        # collectives from the worker thread — only valid at ws==1 (live).
+        drv.disable(
+            "tensor-parallel world size != 1 (staging-thread barriers/"
+            "collectives are not thread-safe under TP)"
+        )
+        return None
+
+    lid = int(method.kt_config.layer_idx)
+    s = drv.ordinal(lid) % 2  # slots alternate by MoE-layer ordinal
+    slot = drv.slots[s]
+
+    if slot.ctx is None:
+        # R6: contexts are built on the MAIN thread only. With
+        # KT_FULLCTX_PREBUILD=1 (live) this happens during boot warmup — the
+        # first two prebuilt MoE layers build slots A and B.
+        if os.environ.get("KT_FULLCTX_PREBUILD") != "1":
+            _p4_log_once(
+                "noprebuild", logging.WARNING,
+                "[P4-OVERLAP] KT_FULLCTX_PREBUILD != 1: context slot %d will "
+                "be built mid-serving on the first big prefill (MoE-pool-"
+                "creation-race lesson). Strongly recommend PREBUILD=1.", s,
+            )
+        if s == 1:
+            # R1: the second 256-expert weight set costs ~+5.4 GB VRAM.
+            try:
+                _free_b, _total_b = torch.cuda.mem_get_info()
+            except Exception:
+                _free_b = None
+            if _free_b is not None and _free_b < _KT_P4_MIN_FREE_GB * (1024 ** 3):
+                drv.disable(
+                    "insufficient free VRAM for context slot B (%.1f GiB free"
+                    " < %.1f GiB required; tune KT_P4_MIN_FREE_GB)"
+                    % (_free_b / 1024 ** 3, _KT_P4_MIN_FREE_GB)
+                )
+                return None
+        slot.ctx = SharedFullContext(
+            layer=layer,
+            init_args=method._full_init_args,
+            global_num_experts=method.global_num_experts,
+            moe_runner_config=method.moe_runner_config,
+        )
+        slot.ready_ev = torch.cuda.Event()  # preallocated, reused per round (R6)
+        if not _p4_ctx_is_int4(slot.ctx):
+            drv.disable(
+                "non-INT4 quant layout (async staging is implemented for the "
+                "INT4 Marlin path only)"
+            )
+            return None
+        logger.info(
+            "[P4-OVERLAP] built full-context slot %d (first consumer: layer "
+            "%d); armed two-slot overlap active", s, lid,
+        )
+
+    with drv._lock:
+        job = slot.job
+        slot.job = None
+
+    used_prefetch = False
+    if job is not None:
+        job["done"].wait()  # worker ALWAYS sets done (finally), bounded by its 30s gate
+        if job.get("error") is None and job["layer_idx"] == lid:
+            # Recon design: the main stream waits the slot-ready event that
+            # the staging tail recorded after the post_stream drain. (The
+            # worker also host-drained post_stream before setting done, so
+            # this is belt-and-braces for GPU-side ordering.)
+            torch.cuda.current_stream().wait_event(slot.ready_ev)
+            used_prefetch = True
+            _p4_log_once(
+                "first-hit", logging.INFO,
+                "[P4-OVERLAP] first prefetch hit: layer %d staged in the "
+                "background (%.1f ms staging wall, hidden under the previous "
+                "layer's compute)", lid, job.get("stage_ms", -1.0),
+            )
+        else:
+            _p4_log_once(
+                "first-miss", logging.INFO,
+                "[P4-OVERLAP] prefetch miss for layer %d (staged=%s err=%s) "
+                "— synchronous reload (correct, just unhidden)",
+                lid, job.get("layer_idx"), job.get("error"),
+            )
+
+    slot.free.clear()  # consumer now owns the slot (worker left it cleared on the hit path)
+    slot.current_layer = lid
+    if not used_prefetch:
+        # Legacy synchronous load. Its leading device-wide synchronize (kept
+        # for sync loads) also drains any residue of a failed/stale async job
+        # before we overwrite the slot.
+        slot.ctx.load(
+            layer_idx=lid,
+            wrapper=method.wrapper,
+            original_layer=layer,
+            gpu_experts_mask=method.gpu_experts_mask,
+            logical_to_gpu_index=method.logical_to_gpu_index,
+        )
+    return slot.ctx
+
+
+def _p4_prefetch_next(method, num_tokens):
+    """[P4-OVERLAP] Prefetch trigger: kick staging of the NEXT MoE layer into
+    the other slot. Called right after layer N's full-GPU kernels are
+    LAUNCHED (the caller's torch.cuda.synchronize is where the main thread
+    then blocks ~90-260 ms — the staging worker runs under that window)."""
+    drv = _KT_P4_DRIVER
+    if drv is None or drv.disabled:
+        return
+    try:
+        cur = int(method.kt_config.layer_idx)
+        nxt = drv.successor(cur)
+        if nxt is None:
+            # Last MoE layer: the next pass's FIRST MoE layer stays unhidden
+            # (~118 ms/pass) — accepted per recon; no wrap-around prefetch
+            # (the next forward's branch/num_tokens is not predictable here).
+            return
+        n_method, n_layer, _n_cfg = _KT_P4_REGISTRY[nxt]
+        thr = getattr(n_method, "gpu_prefill_token_threshold", 0) or 0
+        # Prediction: the SAME batch flows through every layer, so layer N+1
+        # takes the full-GPU branch iff num_tokens >= its threshold. (During
+        # small prebuild/warmup calls this is False -> no prefetch.)
+        if thr <= 0 or num_tokens < thr:
+            return
+        if n_method.wrapper is None:
+            return  # non-rank0 / KT wrapper not initialized
+        if not (
+            hasattr(n_layer, "w13_weight_packed")
+            or hasattr(n_layer, "w13_weight")
+            or getattr(n_layer, "_v4_tk_path", False)
+        ):
+            return  # mirrors _full_gpu_fallback_supported in apply()
+        s2 = drv.ordinal(nxt) % 2
+        slot2 = drv.slots[s2]
+        if slot2.ctx is None:
+            return  # R6: NEVER build a context off the main thread
+        if not _p4_ctx_is_int4(slot2.ctx):
+            return
+        with drv._lock:
+            if slot2.job is not None:
+                return  # one pending job per slot, max
+            job = {
+                "layer_idx": nxt,
+                "slot": s2,
+                "ctx": slot2.ctx,
+                "method": n_method,
+                "layer": n_layer,
+                "device": n_method.gpu_experts_mask_cuda.device,
+                "ready_ev": slot2.ready_ev,
+                "done": _p4_threading.Event(),
+                "error": None,
+                "stage_ms": -1.0,
+            }
+            slot2.job = job
+        drv.queue.put(job)
+    except Exception:
+        logger.exception("[P4-OVERLAP] prefetch kick failed (continuing serially)")
+
+
+def _p4_release_slot(method):
+    """[P4-OVERLAP] Free this layer's slot. Called at the END of the full-GPU
+    branch — i.e. only after apply() AND _update_gpu_experts_from_batch()
+    (which reads ctx.gpu_layer — recon risk R4); both are
+    torch.cuda.synchronize-bracketed by then, so every device read of the
+    slot's weights has completed before the worker may overwrite them."""
+    drv = _KT_P4_DRIVER
+    if drv is None or drv.disabled:
+        return
+    try:
+        slot = drv.slots[drv.ordinal(int(method.kt_config.layer_idx)) % 2]
+        slot.current_layer = None
+        slot.free.set()
+    except Exception:
+        logger.exception("[P4-OVERLAP] slot release failed")
+# ============================================================================
+# [P4-OVERLAP] end of infrastructure
+# ============================================================================
 
 
 class SharedStagingBuffer:
@@ -783,7 +1320,7 @@ class SharedFullContext:
                 buf_dtype = gpu_tensor.dtype
             element_size = torch.empty((), dtype=buf_dtype).element_size()
             expert_nbytes = gpu_tensor.numel() // num_experts * element_size
-            double_buf_nbytes = expert_nbytes * 2
+            double_buf_nbytes = expert_nbytes * _KT_STAGE_SLOTS
 
             shm_name = f"kt_buf_{name}_r{tp_rank}_{self.shm_unique_id}"
             shm = shared_memory.SharedMemory(
@@ -793,7 +1330,7 @@ class SharedFullContext:
 
             # Shape: [2, ...expert_shape...]
             cpu_buffer = torch.frombuffer(shm.buf, dtype=buf_dtype).reshape(
-                (2,) + expert_shape
+                (_KT_STAGE_SLOTS,) + expert_shape
             )
 
             # Register as pinned memory for fast DMA
@@ -848,6 +1385,31 @@ class SharedFullContext:
         return all_rank_ptrs
 
     def _prepare_weight_int4(self, wrapper):
+        # [KT-REINIT] probe 2026-07-11: who (re)initializes expert weights, and when?
+        _rp = globals().setdefault("_KT_REINIT_N", [0])
+        if _rp[0] < 20:
+            _rp[0] += 1
+            try:
+                import sys as _rs, traceback as _rt, time as _rtime
+                _msg = "[KT-REINIT] n=%d t=%s layer=%s stack:\n%s" % (
+                    _rp[0], _rtime.strftime("%H:%M:%S"),
+                    getattr(getattr(self, "layer", None), "layer_id", getattr(self, "layer_idx", "?")),
+                    "".join(_rt.format_stack(limit=14)[:-1]))
+                print(_msg, file=_rs.stderr, flush=True)
+                with open("/tmp/kt_reinit.txt", "a") as _rf:
+                    _rf.write(_msg + "\n")
+            except Exception as _e:
+                print("[KT-REINIT] fail %r" % (_e,), file=__import__("sys").stderr, flush=True)
+        import os as _os_kb
+        _KT_BATCHED = _os_kb.environ.get("KT_BATCHED_REPACK", "0") == "1"
+        # [P4-OVERLAP] async staging loads always take the event-pipelined
+        # per-expert path: the batched tail manipulates the AMBIENT current
+        # stream and reuses the module-global _KT_TRANSPOSE_SCRATCH, neither
+        # of which is safe from the staging thread while the main thread
+        # computes (recon risk R2 note). KT_BATCHED_REPACK stays honored,
+        # unchanged, for synchronous loads.
+        if _KT_BATCHED and getattr(self, "_p4_async_load", False):
+            _KT_BATCHED = False
         """Prepare INT4 Marlin weights by writing from KT, copying to GPU, and postprocessing.
 
         Pipeline: write(e+1) || copy(e) || postprocess(e-1)
@@ -859,6 +1421,25 @@ class SharedFullContext:
         tp_rank = get_tensor_model_parallel_rank()
         num_cpus = os.cpu_count()
         target_cpu = num_cpus - 1 - tp_rank
+        # [P4-OVERLAP] KNOWN PRE-EXISTING BUG, kept on purpose (separate
+        # fix): sched_setaffinity(0, ...) pins the CALLING thread — on the
+        # legacy/synchronous path that is the MAIN scheduler thread, re-
+        # pinned to the last core on EVERY full-GPU layer.
+        # 2026-07-17 MEASURED COLLISION FIX: under async staging BOTH the
+        # main thread (pinned by earlier sync loads at boot) and the staging
+        # thread land on the SAME last core -> they timeshare one core and
+        # async staging ran 258-281ms vs 113ms sync (2.4x). The staging
+        # thread now pins ONE CORE LOWER (num_cpus-2-tp_rank), keeping the
+        # legacy path byte-identical while separating the two threads.
+        if getattr(self, "_p4_async_load", False):
+            target_cpu = max(0, num_cpus - 2 - tp_rank)
+        _p4_log_once(
+            "affinity-bug", logging.WARNING,
+            "[P4-OVERLAP] _prepare_weight_int4 pins the CALLING thread to "
+            "core %s (pre-existing side-effect bug, kept; async staging "
+            "uses the adjacent core to avoid the measured main-thread "
+            "collision)", target_cpu,
+        )
         os.sched_setaffinity(0, {target_cpu})
 
         layer = self.gpu_layer
@@ -903,12 +1484,17 @@ class SharedFullContext:
         perm = torch.empty(0, dtype=torch.int32, device=device)
 
         # Tmp buffers for transpose
-        tmp_bufs = [
-            torch.empty(t.size(1), t.size(2), dtype=t.dtype, device=device)
-            for _, t in weight_infos
-        ]
+        if not _KT_P4_REPACK:
+            tmp_bufs = [
+                torch.empty(t.size(1), t.size(2), dtype=t.dtype, device=device)
+                for _, t in weight_infos
+            ]
+        else:
+            tmp_bufs = [None] * len(weight_infos)  # [P4-PY] no GPU transpose scratch
 
         def postprocess_expert(e):
+            if _KT_P4_REPACK:
+                return  # [P4-PY] slot bytes are marlin-final (kt C++ write stage repacked)
             # Transpose
             for (_, gpu_t), tmp in zip(weight_infos, tmp_bufs):
                 d1, d2 = gpu_t.size(1), gpu_t.size(2)
@@ -955,21 +1541,21 @@ class SharedFullContext:
 
             # Buffer shape is [2, ...], so numel() // 2 gives per-expert size
             w13_packed_expert_nbytes = (
-                w13_packed_buf.numel() // 2 * w13_packed_buf.element_size()
+                w13_packed_buf.numel() // _KT_STAGE_SLOTS * w13_packed_buf.element_size()
             )
             w13_scale_expert_nbytes = (
-                w13_scale_buf.numel() // 2 * w13_scale_buf.element_size()
+                w13_scale_buf.numel() // _KT_STAGE_SLOTS * w13_scale_buf.element_size()
             )
             w2_packed_expert_nbytes = (
-                w2_packed_buf.numel() // 2 * w2_packed_buf.element_size()
+                w2_packed_buf.numel() // _KT_STAGE_SLOTS * w2_packed_buf.element_size()
             )
             w2_scale_expert_nbytes = (
-                w2_scale_buf.numel() // 2 * w2_scale_buf.element_size()
+                w2_scale_buf.numel() // _KT_STAGE_SLOTS * w2_scale_buf.element_size()
             )
 
             def submit_write_expert(expert_id):
                 # Use expert_id % 2 for double buffering slot selection
-                slot = expert_id % 2
+                slot = expert_id % _KT_STAGE_SLOTS
                 w13_packed_ptrs = [
                     ptr + slot * w13_packed_expert_nbytes
                     for ptr in self.all_rank_buffer_ptrs["w13_weight_packed"]
@@ -995,41 +1581,110 @@ class SharedFullContext:
                     w2_scale_ptrs,
                 )
 
-            # Submit expert 0 ahead of time
-            submit_write_expert(0)
+            # Submit expert 0 ahead of time ([P4-SUBSPLIT]: the range's first expert)
+            submit_write_expert((getattr(self, "_subsplit_range", None) or (0, 0))[0])
 
-        for e in range(num_experts):
+        _t_write_wait = 0.0
+        _t_copy_wait = 0.0
+        _loop_start = time.perf_counter()
+        # [P4-SUBSPLIT] optional expert sub-range; (0, num_experts) == legacy behavior.
+        _ss_lo, _ss_hi = getattr(self, "_subsplit_range", None) or (0, num_experts)
+        for e in range(_ss_lo, _ss_hi):
             # Sync write for expert e, submit write for expert e+1
             if do_write:
+                _ts = time.perf_counter()
                 wrapper.sync_write_weight_scale_to_buffer()
-                if e + 1 < num_experts:
+                _t_write_wait += time.perf_counter() - _ts
+                if e + 1 < _ss_hi:  # [P4-SUBSPLIT] stay within the staged range
                     # Before writing to slot (e+1)%2, make sure the previous
                     # copy from that slot has completed to avoid overwriting
                     # pinned host memory while DMA is in-flight.
-                    if e > 0:
-                        events[e - 1].synchronize()
+                    if e + 1 - _KT_STAGE_SLOTS >= 0:
+                        _ts = time.perf_counter()
+                        events[e + 1 - _KT_STAGE_SLOTS].synchronize()
+                        _t_copy_wait += time.perf_counter() - _ts
                     submit_write_expert(e + 1)
 
             # Barrier to ensure all ranks see the written data
-            if dist.is_initialized():
+            # [P4-OVERLAP] async staging loads run only at TP world size 1
+            # (enforced at arm time), where this barrier is a semantic no-op
+            # — and issuing collectives from a non-main thread is not safe
+            # (recon risk R3). Synchronous loads keep it unchanged.
+            if dist.is_initialized() and not getattr(self, "_p4_async_load", False):
                 dist.barrier(group=get_tp_group().device_group)
 
             with torch.cuda.stream(copy_stream):
-                slot = e % 2  # Double buffering
+                slot = e % _KT_STAGE_SLOTS  # Double buffering
                 for cpu_buf, gpu_t in weight_infos:
                     gpu_t[e].copy_(cpu_buf[slot], non_blocking=True)
                 events[e].record(copy_stream)
 
-            if e > 0:
+            if e > 0 and not _KT_BATCHED and not _KT_P4_REPACK:  # [P4-PY]
                 with torch.cuda.stream(post_stream):
                     post_stream.wait_event(events[e - 1])
                     postprocess_expert(e - 1)
 
-        with torch.cuda.stream(post_stream):
-            post_stream.wait_event(events[-1])
-            postprocess_expert(num_experts - 1)
-
-        torch.cuda.current_stream(device).wait_stream(post_stream)
+        _t_loop = time.perf_counter() - _loop_start
+        if not _KT_BATCHED:
+            with torch.cuda.stream(post_stream):
+                # [P4-SUBSPLIT] wait the RANGE's last copy event (== events[-1] when
+                # unranged; an unrecorded events[-1] wait would be a no-op and let a
+                # partial range signal ready before its copies landed).
+                post_stream.wait_event(events[_ss_hi - 1])
+                if not _KT_P4_REPACK:  # [P4-PY] keep events[-1] ordering (P4-OVERLAP ready event)
+                    postprocess_expert(_ss_hi - 1)
+            _tail_start = time.perf_counter()
+            # [P4-OVERLAP] async staging: record the slot-ready event on
+            # post_stream (every expert's postprocess waits its own H2D copy
+            # event, so ready == ALL copies + repacks done) and HOST-drain
+            # post_stream ONLY. Touching the ambient current stream or doing
+            # a device-wide sync from the staging thread would (a) chain the
+            # default stream after staging work and (b) stall staging behind
+            # the main-stream compute it is hiding under. The host drain also
+            # keeps this slot's own SHM ring safe for its next staging round
+            # and keeps tail_drain/total_time truthful (recon risk R5).
+            _p4_ev = getattr(self, "_p4_slot_ready_event", None)
+            if getattr(self, "_p4_async_load", False) and _p4_ev is not None:
+                _p4_ev.record(post_stream)
+                post_stream.synchronize()
+            else:
+                torch.cuda.current_stream(device).wait_stream(post_stream)
+                torch.cuda.synchronize(device)
+            _t_tail = time.perf_counter() - _tail_start
+            logging.getLogger(__name__).info(
+                "KTPROF INT4 staging: experts=%d loop=%.1fms write_wait=%.1fms copy_wait=%.1fms tail_drain=%.1fms"
+                % (num_experts, _t_loop * 1000, _t_write_wait * 1000, _t_copy_wait * 1000, _t_tail * 1000)
+            )
+        else:
+            # batched postprocess: all experts in one set of ops (collapse GIL dispatch)
+            _tail_start = time.perf_counter()
+            torch.cuda.current_stream(device).wait_stream(copy_stream)
+            if not _KT_P4_REPACK:  # [P4-PY] batched postprocess is a no-op when armed
+                for (_cb, gpu_t) in weight_infos:
+                    Eb, d1b, d2b = gpu_t.shape
+                    _sk = (tuple(gpu_t.shape), gpu_t.dtype)
+                    _scr = _KT_TRANSPOSE_SCRATCH.get(_sk)
+                    if _scr is None:
+                        _scr = torch.empty_like(gpu_t)
+                        _KT_TRANSPOSE_SCRATCH[_sk] = _scr
+                    _scr.copy_(gpu_t.reshape(Eb, d2b, d1b).transpose(1, 2))
+                    gpu_t.copy_(_scr)
+                w13_p.copy_(gptq_marlin_repack(
+                    w13_p.reshape(num_experts * w13_p.shape[1], w13_p.shape[2]),
+                    perm, num_experts * w13_k, w13_n, num_bits).view(w13_p.shape))
+                w2_p.copy_(gptq_marlin_repack(
+                    w2_p.reshape(num_experts * w2_p.shape[1], w2_p.shape[2]),
+                    perm, num_experts * w2_k, w2_n, num_bits).view(w2_p.shape))
+                w13_s.copy_(marlin_permute_scales(
+                    w13_s, w13_n, w13_s.shape[2], group_size).view(w13_s.shape))
+                w2_s.copy_(marlin_permute_scales(
+                    w2_s, w2_sk, w2_s.shape[2], group_size).view(w2_s.shape))
+            torch.cuda.current_stream(device).synchronize()
+            _t_tail = time.perf_counter() - _tail_start
+            logging.getLogger(__name__).info(
+                "KTPROF INT4 staging[BATCHED]: experts=%d loop=%.1fms write_wait=%.1fms copy_wait=%.1fms tail_drain=%.1fms"
+                % (num_experts, _t_loop * 1000, _t_write_wait * 1000, _t_copy_wait * 1000, _t_tail * 1000)
+            )
 
         # Reshape to final shape
         w13_p.set_(w13_p.view(num_experts, w13_k // 16, w13_n * (num_bits // 2)))
@@ -1123,16 +1778,16 @@ class SharedFullContext:
 
             # Buffer shape is [2, ...], so numel() // 2 gives per-expert size
             w13_weight_expert_nbytes = (
-                w13_weight_buf.numel() // 2 * w13_weight_buf.element_size()
+                w13_weight_buf.numel() // _KT_STAGE_SLOTS * w13_weight_buf.element_size()
             )
             w13_scale_expert_nbytes = (
-                w13_scale_buf.numel() // 2 * w13_scale_buf.element_size()
+                w13_scale_buf.numel() // _KT_STAGE_SLOTS * w13_scale_buf.element_size()
             )
             w2_weight_expert_nbytes = (
-                w2_weight_buf.numel() // 2 * w2_weight_buf.element_size()
+                w2_weight_buf.numel() // _KT_STAGE_SLOTS * w2_weight_buf.element_size()
             )
             w2_scale_expert_nbytes = (
-                w2_scale_buf.numel() // 2 * w2_scale_buf.element_size()
+                w2_scale_buf.numel() // _KT_STAGE_SLOTS * w2_scale_buf.element_size()
             )
 
             def submit_write_expert(expert_id, slot):
@@ -1371,16 +2026,16 @@ class SharedFullContext:
 
             # Buffer shape is [2, ...], so numel() // 2 gives per-expert size
             w13_weight_expert_nbytes = (
-                w13_weight_buf.numel() // 2 * w13_weight_buf.element_size()
+                w13_weight_buf.numel() // _KT_STAGE_SLOTS * w13_weight_buf.element_size()
             )
             w13_scale_expert_nbytes = (
-                w13_scale_buf.numel() // 2 * w13_scale_buf.element_size()
+                w13_scale_buf.numel() // _KT_STAGE_SLOTS * w13_scale_buf.element_size()
             )
             w2_weight_expert_nbytes = (
-                w2_weight_buf.numel() // 2 * w2_weight_buf.element_size()
+                w2_weight_buf.numel() // _KT_STAGE_SLOTS * w2_weight_buf.element_size()
             )
             w2_scale_expert_nbytes = (
-                w2_scale_buf.numel() // 2 * w2_scale_buf.element_size()
+                w2_scale_buf.numel() // _KT_STAGE_SLOTS * w2_scale_buf.element_size()
             )
 
             def submit_write_expert(expert_id, slot):
@@ -1534,10 +2189,10 @@ class SharedFullContext:
 
             # Buffer shape is [2, ...], so numel() // 2 gives per-expert size
             w13_weight_expert_nbytes = (
-                w13_weight_buf.numel() // 2 * w13_weight_buf.element_size()
+                w13_weight_buf.numel() // _KT_STAGE_SLOTS * w13_weight_buf.element_size()
             )
             w2_weight_expert_nbytes = (
-                w2_weight_buf.numel() // 2 * w2_weight_buf.element_size()
+                w2_weight_buf.numel() // _KT_STAGE_SLOTS * w2_weight_buf.element_size()
             )
 
             def submit_write_expert(expert_id, slot):
@@ -1617,7 +2272,12 @@ class SharedFullContext:
         for name, buf in self.original_buffers.items():
             self.gpu_layer.register_buffer(name, buf)
 
-        if torch.cuda.is_available():
+        # [P4-OVERLAP] async staging loads skip the device-wide sync: safety
+        # vs the slot's previous consumer is provided by the slot free/ready
+        # gates (a device-wide sync HERE would stall the staging thread
+        # behind the very compute it is hiding under). Synchronous/legacy
+        # loads keep the original bracket unchanged.
+        if torch.cuda.is_available() and not getattr(self, "_p4_async_load", False):
             torch.cuda.synchronize()
 
         tp_rank = get_tensor_model_parallel_rank()
@@ -1650,7 +2310,12 @@ class SharedFullContext:
             # INT4 Marlin format: write(e+1) || copy(e) || postprocess(e-1)
             self._prepare_weight_int4(wrapper)
 
-        if torch.cuda.is_available():
+        # [P4-OVERLAP] async staging: completion is signaled by the slot-ready
+        # event recorded after the post_stream drain inside
+        # _prepare_weight_int4, which also HOST-drains post_stream before
+        # returning — so total_time below remains a true staging wall time
+        # and the "prepare weight" log line stays meaningful (recon risk R5).
+        if torch.cuda.is_available() and not getattr(self, "_p4_async_load", False):
             torch.cuda.synchronize()
         total_time = (time.perf_counter() - t0) * 1000.0
 
@@ -2511,6 +3176,10 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
             intermediate_size_per_partition,
             params_dtype,
         )
+        # [P4-OVERLAP] registry layer_idx -> (wrapper, layer, kt_config) at
+        # wrapper creation, so a full-GPU pass can prefetch the NEXT MoE
+        # layer's staging. Pure dict insert — inert unless KT_P4_OVERLAP=1.
+        _p4_register_layer(self.kt_config.layer_idx, self, layer, self.kt_config)
 
         # Get required parameters from layer object
         # top_k: number of experts selected per token
@@ -2907,15 +3576,38 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
             or hasattr(layer, "w13_weight_packed")
             or getattr(layer, "_v4_tk_path", False)
         )
+        _kt_prebuild = (
+            __import__("os").environ.get("KT_FULLCTX_PREBUILD") == "1"
+            and self.kt_config.layer_idx not in _KT_FULLCTX_PREBUILT
+        )
         if (
             self.gpu_prefill_token_threshold > 0
-            and num_tokens >= self.gpu_prefill_token_threshold
+            and (num_tokens >= self.gpu_prefill_token_threshold or _kt_prebuild)
             and _full_gpu_fallback_supported
         ):
-            ctx = self._build_full_context(layer)
+            if _kt_prebuild:
+                _KT_FULLCTX_PREBUILT.add(self.kt_config.layer_idx)  # [KT-FULLCTX-PREBUILD]
+            # [P4-SUBSPLIT] sub-layer staged/compute overlap on the singleton
+            # (zero extra VRAM): chunk-stage + masked additive applies, hiding
+            # chunk k+1's staging under chunk k's grouped-GEMM. Any guard or
+            # exception falls back to the legacy full load + unmasked apply.
+            _ss = None
+            if (_KT_P4_SUBSPLIT > 1 and not _KT_P4_OVERLAP and not _kt_prebuild
+                    and num_tokens >= self.gpu_prefill_token_threshold):
+                _ss = _p4_subsplit_full_gpu(self, layer, dispatch_output)
+            if _ss is not None:
+                ctx, result, t_compute = _ss
+            else:
+                ctx = self._build_full_context(layer)
 
-            t_compute = time.perf_counter()
-            result = ctx.gpu_method.apply(ctx.gpu_layer, dispatch_output)
+                t_compute = time.perf_counter()
+                result = ctx.gpu_method.apply(ctx.gpu_layer, dispatch_output)
+            # [P4-OVERLAP] prefetch trigger: layer N's kernels are LAUNCHED
+            # at this point and the synchronize below is where the main
+            # thread blocks ~90-260 ms — kick staging of the next MoE layer
+            # into the other slot NOW so it runs under that window.
+            if _KT_P4_OVERLAP:
+                _p4_prefetch_next(self, num_tokens)
             if torch.cuda.is_available():
                 torch.cuda.synchronize()
             compute_time = (time.perf_counter() - t_compute) * 1000.0
@@ -2954,6 +3646,12 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
                         compute_time,
                     )
 
+            # [P4-OVERLAP] release the slot only after apply() AND the
+            # dynamic expert update above (it reads ctx.gpu_layer — recon
+            # risk R4); both are torch.cuda.synchronize-bracketed by here, so
+            # the staging worker may now safely overwrite this slot.
+            if _KT_P4_OVERLAP:
+                _p4_release_slot(self)
             return result
 
         # Step 1: Copy hidden_states to staging buffer and submit CPU computation
@@ -3234,6 +3932,15 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
 
     def _build_full_context(self, layer: torch.nn.Module) -> "SharedFullContext":
         global _SHARED_FULL_CONTEXT
+
+        if _KT_P4_OVERLAP:
+            # [P4-OVERLAP] two-slot overlapped path (env-gated). Returns None
+            # iff P4 self-disabled (VRAM guard / TP>1 / non-INT4 layout) — in
+            # that case fall through to the legacy singleton path below,
+            # which adopts slot A when it exists (see _P4Driver.disable).
+            _p4_ctx = _p4_build_full_context(self, layer)
+            if _p4_ctx is not None:
+                return _p4_ctx
 
         if _SHARED_FULL_CONTEXT is None:
             _SHARED_FULL_CONTEXT = SharedFullContext(

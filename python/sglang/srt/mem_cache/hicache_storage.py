@@ -228,6 +228,11 @@ class HiCacheFile(HiCacheStorage):
         except FileNotFoundError:
             logger.warning(f"Failed to fetch {key} from HiCacheFile storage.")
             return None
+        except OSError as e:
+            # [NSA-L3-V2] short read (old-format page) or IO error = treat as miss,
+            # never let it propagate and kill the prefetch IO thread.
+            logger.warning(f"[NSA-L3-V2] treating {key} as miss: {e}")
+            return None
 
     def batch_get(
         self,

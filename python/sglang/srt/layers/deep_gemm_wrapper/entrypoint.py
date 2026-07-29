@@ -19,6 +19,14 @@ logger = logging.getLogger(__name__)
 if ENABLE_JIT_DEEPGEMM:
     import deep_gemm
     from deep_gemm.utils.layout import get_mn_major_tma_aligned_tensor  # noqa: F401
+else:
+    # NSA indexer + configure_deep_gemm_num_sms need deep_gemm even when the
+    # JIT GEMM path is disabled (SGLANG_ENABLE_JIT_DEEPGEMM=0). Import it if
+    # available so module-global references don't raise NameError.
+    try:
+        import deep_gemm  # noqa: F401
+    except Exception:
+        deep_gemm = None
 
 _SANITY_CHECK = get_bool_env_var("SGLANG_DEEPGEMM_SANITY_CHECK")
 

@@ -52,6 +52,9 @@ class ModelImpl(str, Enum):
 
 
 def is_deepseek_nsa(config: PretrainedConfig) -> bool:
+    import os
+    if os.environ.get("SGLANG_FORCE_DENSE_MLA") == "1":
+        return False
     return (
         config.architectures is not None
         and config.architectures[0]

@@ -217,6 +217,13 @@ class _ColumnvLLMParameter(BasevLLMParameter):
                         self.output_dim, start_idx, shard_size
                     )
 
+        if param_data.shape != loaded_weight.shape:  # [INT8NE-DBG]
+            raise AssertionError(
+                f"[INT8NE-DBG] merged-col mismatch cls={type(self).__name__} "
+                f"param={tuple(self.data.shape)} slice={tuple(param_data.shape)} "
+                f"loaded={tuple(loaded_weight.shape)} out_dim={getattr(self,'output_dim',None)} "
+                f"packed_dim={getattr(self,'packed_dim',None)} off={shard_offset} size={shard_size}"
+            )
         assert param_data.shape == loaded_weight.shape
         param_data.copy_(loaded_weight)
 

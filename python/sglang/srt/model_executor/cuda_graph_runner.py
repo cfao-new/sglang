@@ -14,6 +14,7 @@
 """Run the model with cuda graph and torch.compile."""
 
 from __future__ import annotations
+import os as _os_f34
 
 import bisect
 import gc
@@ -494,7 +495,15 @@ class CudaGraphRunner:
         )
         log_info_on_rank0(logger, f"Capture cuda graph bs {self.capture_bs}")
         if KTRANSFORMERS_AVAILABLE:
-            KTMoEWrapper.set_capture_batch_sizes(self.capture_bs)
+            # [BUFFIX] F2 fix: kt buffers key on TOKEN count; under spec (TARGET_VERIFY,
+            # num_tokens_per_bs=num_draft_tokens) graphs run nt=bs*k, so passing bs here means NO
+            # verify buffer is ever cached -> captured graphs bake pointers into the churned temp
+            # slot (root of F34 bs>1 replay segfault / replay garble / idle transient). Env-gated.
+            _kt_capture_sizes = self.capture_bs
+            if os.environ.get("KT_BUFFIX") == "1" and self.num_tokens_per_bs != 1:
+                _kt_capture_sizes = [b * self.num_tokens_per_bs for b in self.capture_bs]
+                log_info_on_rank0(logger, f"[BUFFIX] kt capture buffer sizes -> token counts {_kt_capture_sizes}")
+            KTMoEWrapper.set_capture_batch_sizes(_kt_capture_sizes)
 
         # If returning hidden states is enabled, set initial capture hidden mode to full to avoid double-capture on startup
         if model_runner.server_args.enable_return_hidden_states:
@@ -940,8 +949,20 @@ class CudaGraphRunner:
         # Set graph pool id globally to be able to use symmetric memory
         set_graph_pool_id(get_global_graph_memory_pool())
 
+        # KT-fix A/B 2026-07-13 (POOLFIX): shared-pool intermediate aliasing is a live-only
+        # suspect for the verify-replay nondeterminism. Own-pool-per-graph when
+        # KT_GRAPH_OWN_POOL=1 (VRAM cost trivial at bs<=3).
+        import os as _pf_os
+        _pf_own = _pf_os.environ.get("KT_GRAPH_OWN_POOL", "0") == "1"
+        _pf_pool = (
+            self.device_module.graph_pool_handle()
+            if _pf_own
+            else get_global_graph_memory_pool()
+        )
+        if _pf_own:
+            set_graph_pool_id(_pf_pool)
         out = self._capture_graph(
-            graph, get_global_graph_memory_pool(), stream, run_once
+            graph, _pf_pool, stream, run_once
         )
 
         return graph, out
@@ -1074,6 +1095,24 @@ class CudaGraphRunner:
             graph_key = f"{get_current_stream_idx()}_{self.bs}"
         else:
             graph_key = self.bs
+        if _os_f34.environ.get("KT_F34_DUMP", "0") == "1":
+            try:
+                import json as _f34j, sys as _f34s
+                _present = graph_key in self.graphs
+                _rec = {"gk": str(graph_key), "bs": int(self.bs),
+                        "rnt": int(getattr(self, "raw_num_token", -1)),
+                        "present": bool(_present),
+                        "fwd": str(getattr(forward_batch, "forward_mode", None)),
+                        "nkeys": len(self.graphs)}
+                try:
+                    _rec["in0"] = self.buffers.input_ids[:min(8,self.raw_num_token)].tolist()
+                    _rec["pos0"] = self.buffers.positions[:min(8,self.raw_num_token)].tolist()
+                except Exception as _e0:
+                    _rec["buferr"] = repr(_e0)
+                _f34s.stderr.write("[F34-REPLAY] " + _f34j.dumps(_rec) + "\n"); _f34s.stderr.flush()
+                with open("/tmp/f34_replay.jsonl","a") as _f: _f.write(_f34j.dumps(_rec)+"\n")
+            except Exception as _ee:
+                import sys as _f34s2; _f34s2.stderr.write("[F34-REPLAY] fail %r\n"%(_ee,)); _f34s2.stderr.flush()
         self.graphs[graph_key].replay()
 
         output = self.output_buffers[graph_key]
@@ -1139,7 +1178,16 @@ class CudaGraphRunner:
                 retrive_next_sibling=None,
                 draft_token_num=self.num_tokens_per_bs,
             )
-            spec_info.capture_hidden_mode = CaptureHiddenMode.NULL
+            # [DSPARK-AUXG] capture the verify graphs with FULL aux capture when the DSpark
+            # Phase-5 graph mode is armed (KT_DSPARK_AUX_GRAPH=1): the model's aux appends +
+            # the logits_processor torch.cat(aux) are BAKED into the graph; replay then returns
+            # fresh aux for all nt rows via output.hidden_states[:raw_num_token]. NULL otherwise
+            # (byte-identical default).
+            spec_info.capture_hidden_mode = (
+                CaptureHiddenMode.FULL
+                if os.environ.get("KT_DSPARK_AUX_GRAPH", "0") == "1"
+                else CaptureHiddenMode.NULL
+            )
 
         return spec_info
 

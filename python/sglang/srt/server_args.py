@@ -1415,6 +1415,9 @@ class ServerArgs:
                 )
 
             if self.kv_cache_dtype == "auto":
+                # V4 compressed attention needs FP8 KV cache.
+                # SM < 90 GPUs handle the FP8 storage via PyTorch fallbacks
+                # (the Triton FP8 path is gated on SM version in the write code).
                 self.kv_cache_dtype = "fp8_e4m3"
                 logger.warning(
                     f"Setting KV cache dtype to {self.kv_cache_dtype} for {model_arch}."
@@ -2877,17 +2880,34 @@ class ServerArgs:
                     "Max running requests is reset to 48 for speculative decoding. You can override this by explicitly setting --max-running-requests."
                 )
 
-            self.disable_overlap_schedule = True
             self.enable_mixed_chunk = False
             self.speculative_eagle_topk = self.speculative_ngram_max_bfs_breadth
+            # KT fork patch (NGRAM V2 port): NGRAM used to UNCONDITIONALLY disable the
+            # overlap scheduler, which caused a 14x decode regression on this hybrid
+            # CPU/GPU ktransformers pipeline (overlap is load-bearing). Upstream now
+            # disables overlap only on CPU. Mirror that, gated behind KT_NGRAM_SPEC_V2
+            # (default "1" when unset => overlap ON for CUDA). Set KT_NGRAM_SPEC_V2=0
+            # in a drop-in to force the legacy unconditional disable (byte-identical
+            # pre-patch behavior) for rollback.
+            _ngram_spec_v2 = os.environ.get("KT_NGRAM_SPEC_V2", "1")
+            if _ngram_spec_v2 != "0" and self.device == "cuda":
+                self.disable_overlap_schedule = False
+            else:
+                self.disable_overlap_schedule = True
             if self.speculative_num_draft_tokens is None:
                 self.speculative_num_draft_tokens = (
                     self.speculative_ngram_max_match_window_size
                 )
-            logger.warning(
-                "The overlap scheduler and mixed chunked prefill are disabled because of "
-                "using ngram speculative decoding."
-            )
+            if self.disable_overlap_schedule:
+                logger.warning(
+                    "The overlap scheduler and mixed chunked prefill are disabled because of "
+                    "using ngram speculative decoding."
+                )
+            else:
+                logger.warning(
+                    "mixed chunked prefill is disabled because of using ngram speculative "
+                    "decoding; overlap scheduler stays enabled (KT_NGRAM_SPEC_V2=1)."
+                )
 
             if (
                 self.speculative_eagle_topk > 1

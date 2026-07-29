@@ -216,6 +216,20 @@ class DeepseekV2WeightLoaderMixin:
                     # Skip loading extra bias for GPTQ models.
                     if name.endswith(".bias") and name not in params_dict:
                         continue
+                    # [INT8NE] stale-duplicate strays from mixed shard files:
+                    #  - bf16 .weight for modules the index maps to weight_packed
+                    #    (-mse shards physically retain the replaced originals)
+                    #  - int8 packed/scale/shape for modules that stayed bf16
+                    #    (donor extract shards physically retain excluded modules)
+                    if name not in params_dict:
+                        _stem, _, _leaf = name.rpartition(".")
+                        if _leaf == "weight" and _stem + ".weight_packed" in params_dict:
+                            break
+                        if (
+                            _leaf in ("weight_packed", "weight_scale", "weight_shape")
+                            and _stem + ".weight" in params_dict
+                        ):
+                            break
                     param = params_dict[name]
                     weight_loader = param.weight_loader
                     maybe_executor_submit(
@@ -314,6 +328,14 @@ class DeepseekV2WeightLoaderMixin:
                                         "fused_qkv_a_proj_with_mqa",
                                     )
                                 )
+                                # [INT8NE] donor int8 strays (packed/scale/shape pairs)
+                                # for the excluded bf16 fused module — drop the pair.
+                                if param_name not in params_dict and param_name.rpartition(
+                                    "."
+                                )[2] in ("weight_packed", "weight_scale", "weight_shape"):
+                                    cached_a_proj.pop(q_a_proj_name)
+                                    cached_a_proj.pop(kv_a_proj_name)
+                                    continue
                                 param = params_dict[param_name]
 
                                 weight_loader = getattr(

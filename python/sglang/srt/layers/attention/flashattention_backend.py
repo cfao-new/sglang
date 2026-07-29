@@ -501,6 +501,31 @@ class FlashAttentionBackend(AttentionBackend):
                     forward_batch.seq_lens_cpu.max().item()
                     + self.speculative_num_draft_tokens
                 )
+                # KT-fix 2026-07-12 (TVFIX): under V2 overlap seq_lens_cpu is STALE (frozen at
+                # the scheduler's last-known value; GDIFF retained data: dev=13 vs cpu=6, drift
+                # grows per verify). max_seq_len_k sizes the page_table slice below, while the
+                # kernel reads k-extent from DEVICE cache_seqlens -> rows walk past the slice
+                # -> garbage slot ids -> illegal access (bs>1 eager verify; page-1 amplifies).
+                import os as _tv_os
+                _tv_dev_max = None
+                if _tv_os.environ.get("KT_FA3_TV_DEVLENS", "1") == "1":
+                    _tv_dev_max = int(forward_batch.seq_lens.max().item())
+                    _tv_msk = _tv_dev_max + self.speculative_num_draft_tokens
+                    if _tv_msk > metadata.max_seq_len_k:
+                        metadata.max_seq_len_k = _tv_msk
+                if _tv_os.environ.get("KT_FA3_TV_CHECK", "1") == "1":
+                    try:
+                        import json as _tv_json
+                        if _tv_dev_max is None:
+                            _tv_dev_max = int(forward_batch.seq_lens.max().item())
+                        _tv_rec = {"bs": int(forward_batch.seq_lens.numel()),
+                                   "slc": int(forward_batch.seq_lens_cpu.max().item()),
+                                   "sld": _tv_dev_max,
+                                   "msk": int(metadata.max_seq_len_k)}
+                        with open("/tmp/fa3_tv_check.jsonl", "a") as _tv_f:
+                            _tv_f.write(_tv_json.dumps(_tv_rec) + "\n")
+                    except Exception:
+                        pass
                 metadata.cu_seqlens_q = torch.arange(
                     0,
                     batch_size * self.speculative_num_draft_tokens + 1,
@@ -1988,6 +2013,30 @@ class FlashAttentionBackend(AttentionBackend):
                 metadata.max_seq_len_k = (
                     seq_lens_cpu.max().item() + self.speculative_num_draft_tokens
                 )
+                # KT-fix 2026-07-12 (TVFIX-R): seq_lens_cpu is STALE under V2 overlap (frozen
+                # at scheduler-known values; tv_check retained: slc=24 vs sld=242). It sizes
+                # max_seq_pages = the page_table COPY WIDTH below, while the kernel reads
+                # per-row extents from device-true cache_seqlens_int32 -> columns beyond the
+                # copy retain the shared static buffer's PREVIOUS occupant (warmup / other
+                # requests / boot zeros) -> verify attends foreign KV = bs=1 replay garble
+                # (matched_stop=154820 = warmup special-token KV).
+                import os as _tvr_os
+                if _tvr_os.environ.get("KT_FA3_TV_DEVLENS", "1") == "1":
+                    _tvr_max = (
+                        int(seq_lens.max().item()) + self.speculative_num_draft_tokens
+                    )
+                    if _tvr_max > metadata.max_seq_len_k:
+                        metadata.max_seq_len_k = _tvr_max
+                if _tvr_os.environ.get("KT_FA3_TV_CHECK", "1") == "1":
+                    try:
+                        import json as _tvr_json
+                        _tvr_rec = {"p": "replay", "bs": int(seq_lens.numel()),
+                                    "slc": int(seq_lens_cpu.max().item()),
+                                    "msk": int(metadata.max_seq_len_k)}
+                        with open("/tmp/fa3_tv_check.jsonl", "a") as _tvr_f:
+                            _tvr_f.write(_tvr_json.dumps(_tvr_rec) + "\n")
+                    except Exception:
+                        pass
                 metadata.cu_seqlens_k[1:].copy_(
                     torch.cumsum(metadata.cache_seqlens_int32, dim=0, dtype=torch.int32)
                 )

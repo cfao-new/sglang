@@ -384,6 +384,36 @@ class CompressedTensorsWNA16MoE(CompressedTensorsMoEScheme):
             if expert_map is not None:
                 global_num_experts = self.moe_runner_config.num_experts
 
+        # KT diagnostic 2026-07-12: split small-M marlin calls into M=1 (validated shape)
+        import os as _spl_os
+        if _spl_os.environ.get("KT_MARLIN_M1_SPLIT", "0") == "1" and 1 < x.shape[0] <= 32:
+            import torch as _spl_t
+            _outs = []
+            for _i in range(x.shape[0]):
+                _outs.append(fused_marlin_moe(
+                    x[_i:_i+1],
+                    layer.w13_weight_packed,
+                    layer.w2_weight_packed,
+                    layer.w13_weight_scale,
+                    layer.w2_weight_scale,
+                    router_logits[_i:_i+1],
+                    topk_weights[_i:_i+1],
+                    topk_ids[_i:_i+1],
+                    global_num_experts=global_num_experts,
+                    expert_map=expert_map,
+                    g_idx1=layer.w13_weight_g_idx,
+                    g_idx2=layer.w2_weight_g_idx,
+                    sort_indices1=layer.w13_g_idx_sort_indices,
+                    sort_indices2=layer.w2_g_idx_sort_indices,
+                    num_bits=self.num_bits,
+                    is_k_full=self.is_k_full,
+                    routed_scaling_factor=self.moe_runner_config.routed_scaling_factor,
+                ))
+            _g = globals().setdefault("_SPL_N", [0])
+            if _g[0] < 3:
+                _g[0] += 1
+                print(f"[wNa16-M1SPLIT] active M={x.shape[0]} (n={_g[0]})", flush=True)
+            return StandardCombineInput(hidden_states=_spl_t.cat(_outs, dim=0))
         output = fused_marlin_moe(
             x,
             layer.w13_weight_packed,

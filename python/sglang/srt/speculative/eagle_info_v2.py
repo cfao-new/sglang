@@ -246,8 +246,43 @@ class EagleVerifyInputV2Mixin:
             target_worker.model_runner.graph_runner
             and target_worker.model_runner.graph_runner.can_run(verify_forward_batch)
         )
+        # KT-fix 2026-07-14 (BSGATE-EAGLE): EAGLE verify shares NGRAM's TARGET_VERIFY
+        # graph-replay corruptor (CPU-expert nondeterminism under replay pacing; see
+        # ngram_info.py:554 BSGATE). EAGLE's prepare_for_v2_verify never consulted
+        # KT_VERIFY_GRAPH_MAX_BS -> it always replayed -> garbled even at gate=0.
+        # Mirror the NGRAM clamp: verify eager above the gate.
+        import os as _bsos
+        try:
+            _bs_gate = int(_bsos.environ.get("KT_VERIFY_GRAPH_MAX_BS", "1"))
+        except Exception:
+            _bs_gate = 1
+        if can_run_cuda_graph and len(batch.req_pool_indices) > _bs_gate:
+            can_run_cuda_graph = False
+        _bg_n = globals().setdefault("_BSGATE_EAGLE_TRACE", [0])
+        if _bg_n[0] < 24:
+            _bg_n[0] += 1
+            try:
+                import json as _bgj
+                _vfb = verify_forward_batch
+                def _h(x):
+                    return None if x is None else x[:8].tolist()
+                _rec = {
+                    "n": _bg_n[0], "gate": _bs_gate,
+                    "bs": int(len(batch.req_pool_indices)),
+                    "can_graph": bool(can_run_cuda_graph),
+                    "fwd": str(batch.forward_mode),
+                    "ocl": _h(getattr(_vfb, "out_cache_loc", None)),
+                    "sl": _h(getattr(_vfb, "seq_lens", None)),
+                    "pos": _h(getattr(_vfb, "positions", None)),
+                }
+                open("/tmp/bsgate_eagle.jsonl", "a").write(_bgj.dumps(_rec) + "\n")
+            except Exception as _be:
+                open("/tmp/bsgate_eagle.jsonl", "a").write("ERR " + repr(_be) + "\n")
         if can_run_cuda_graph:
             target_worker.model_runner.graph_runner.replay_prepare(verify_forward_batch)
+            if _bsos.environ.get("KT_VERIFY_SYNC", "1") == "1":
+                import torch as _vst
+                _vst.cuda.synchronize()
         else:
             if not batch.forward_mode.is_idle():
                 target_worker.model_runner.attn_backend.init_forward_metadata(
