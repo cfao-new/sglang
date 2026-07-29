@@ -495,15 +495,10 @@ class CudaGraphRunner:
         )
         log_info_on_rank0(logger, f"Capture cuda graph bs {self.capture_bs}")
         if KTRANSFORMERS_AVAILABLE:
-            # [BUFFIX] F2 fix: kt buffers key on TOKEN count; under spec (TARGET_VERIFY,
-            # num_tokens_per_bs=num_draft_tokens) graphs run nt=bs*k, so passing bs here means NO
-            # verify buffer is ever cached -> captured graphs bake pointers into the churned temp
-            # slot (root of F34 bs>1 replay segfault / replay garble / idle transient). Env-gated.
-            _kt_capture_sizes = self.capture_bs
-            if os.environ.get("KT_BUFFIX") == "1" and self.num_tokens_per_bs != 1:
-                _kt_capture_sizes = [b * self.num_tokens_per_bs for b in self.capture_bs]
-                log_info_on_rank0(logger, f"[BUFFIX] kt capture buffer sizes -> token counts {_kt_capture_sizes}")
-            KTMoEWrapper.set_capture_batch_sizes(_kt_capture_sizes)
+            # KExpertsCPUBuffer.get_buffer() receives num_tokens (not num_seqs),
+            # so register the effective num_tokens per batch size.
+            num_tokens_bs = [bs * self.num_tokens_per_bs for bs in self.capture_bs]
+            KTMoEWrapper.set_capture_batch_sizes(num_tokens_bs)
 
         # If returning hidden states is enabled, set initial capture hidden mode to full to avoid double-capture on startup
         if model_runner.server_args.enable_return_hidden_states:
