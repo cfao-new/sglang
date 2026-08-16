@@ -76,6 +76,20 @@ class FlashMLABackend(FlashInferMLAAttnBackend):
         self.data_type = model_runner.kv_cache_dtype
         self.q_data_type = model_runner.dtype
         self.kv_cache_dim = self.kv_lora_rank + self.qk_rope_head_dim
+        # === [FLASHMLA-FP8-DIM] ===
+        # A packed fp8 pool stores 656 per token (512 fp8 nope | 16 scale | 128 bf16 rope), not the
+        # 576 that kv_lora_rank + qk_rope_head_dim implies. Every view of the KV buffer in this
+        # backend uses self.kv_cache_dim, so it must come from the POOL -- the object that actually
+        # chose the width in model_runner_kv_cache_mixin -- rather than be re-derived from model
+        # config. Without this, forward_decode raises
+        #   shape '[-1, 64, 1, 576]' is invalid for input of size 193504256   (= 656 * 294976)
+        # Guarded on the pool's own flag, so bf16 pools keep the original value exactly.
+        _fm_pool = getattr(model_runner, "token_to_kv_pool", None)
+        if getattr(_fm_pool, "nsa_kv_cache_store_fp8", False) and getattr(
+            _fm_pool, "kv_cache_dim", None
+        ):
+            self.kv_cache_dim = _fm_pool.kv_cache_dim
+        # === END [FLASHMLA-FP8-DIM] ===
         # Check if KV cache is FP8 (supports both e4m3 and e5m2)
         self.is_fp8_kvcache = self.data_type in {
             torch.float8_e4m3fn,
@@ -357,12 +371,39 @@ class FlashMLABackend(FlashInferMLAAttnBackend):
         if k is not None:
             assert v is not None
             if save_kv_cache:
-                forward_batch.token_to_kv_pool.set_kv_buffer(
-                    layer,
-                    cache_loc,
-                    k,
-                    v,
-                )
+                # === [FLASHMLA-FP8-WRITE] ===
+                # MLATokenToKVPool.set_kv_buffer() asserts `not nsa_kv_cache_store_fp8`: it cannot
+                # write the packed fp8 row (512 fp8 nope | 16 scale | 128 bf16 rope). Its sibling
+                # set_mla_kv_buffer() CAN -- via quantize_k_cache_separate + set_mla_kv_buffer_triton
+                # -- but takes nope and rope as separate tensors. Split the latent and use it.
+                # Without this, packed fp8 cannot be written at all, which forces the fa3 route,
+                # whose fp8 path is gated to head_dim <= 256 (absorbed MLA is 576) and therefore
+                # dequantises the whole key buffer every decode step (measured -56%).
+                # The READ side of this same function is already fp8-native (is_fp8_kvcache ->
+                # scaled_fp8_quant -> flash_mla_with_kvcache), so fixing the write completes the
+                # SM90 native-fp8 MLA decode path.
+                import os as _fm_os
+                _pool = forward_batch.token_to_kv_pool
+                if (
+                    getattr(_pool, "nsa_kv_cache_store_fp8", False)
+                    and _fm_os.environ.get("KT_FLASHMLA_FP8_WRITE", "1") == "1"
+                    and hasattr(_pool, "set_mla_kv_buffer")
+                ):
+                    _r = _pool.kv_lora_rank
+                    _pool.set_mla_kv_buffer(
+                        layer,
+                        cache_loc,
+                        k[..., :_r],
+                        k[..., _r:],
+                    )
+                else:
+                    forward_batch.token_to_kv_pool.set_kv_buffer(
+                        layer,
+                        cache_loc,
+                        k,
+                        v,
+                    )
+                # === END [FLASHMLA-FP8-WRITE] ===
         bs = forward_batch.batch_size
         k_cache = forward_batch.token_to_kv_pool.get_key_buffer(layer.layer_id)
 
@@ -401,6 +442,16 @@ class FlashMLABackend(FlashInferMLAAttnBackend):
                 causal=True,
                 descale_q=descale_q,
                 descale_k=descale_k,
+                # === [FLASHMLA-FP8-FLAG] ===
+                # Without this the kernel validates head_size_k against the standard 576 MLA row and
+                # rejects our packed fp8 row of 656 (512 fp8 | 16 scale | 128 bf16 rope) with
+                #   "kcache must have shape (num_blocks, page_block_size, num_heads_k, head_size_k)".
+                # nsa_backend.py:~1738 passes is_fp8_kvcache=True for exactly this reason and serves
+                # the same packed layout successfully. Everything else the fp8 path needs is already
+                # prepared above (scaled_fp8_quant on q, descale_q, descale_k); only the flag was
+                # missing. False on bf16 pools, which is what the kernel already assumes by default.
+                is_fp8_kvcache=self.is_fp8_kvcache,
+                # === END [FLASHMLA-FP8-FLAG] ===
             )
 
             return o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
