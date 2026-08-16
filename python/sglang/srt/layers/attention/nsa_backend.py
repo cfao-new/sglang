@@ -21,6 +21,11 @@ from sglang.srt.layers.attention.nsa.nsa_mtp_verification import (
     verify_single_backend_fused_metadata_copy,
 )
 from sglang.srt.layers.attention.nsa.quant_k_cache import quantize_k_cache
+# === [SPARSEPF] env-gated sparse prefill over the plain-576 fp8 pool ===
+import os as _spf_os
+
+def _sparsepf_enabled() -> bool:
+    return _spf_os.environ.get("KT_SPARSE_PREFILL", "0") == "1"
 from sglang.srt.layers.attention.nsa.transform_index import (
     transform_index_page_table_decode,
     transform_index_page_table_prefill,
@@ -211,6 +216,13 @@ class NSAIndexerMetadata(BaseIndexerMetadata):
     def get_token_to_batch_idx(self) -> torch.Tensor:
         return self.attn_metadata.token_to_batch_idx
 
+    # [SYNC-V0515] upstream BaseIndexerMetadata additions
+    def get_dsa_extend_len_cpu(self):
+        return self.get_nsa_extend_len_cpu()
+
+    def get_indexer_seq_len(self):
+        return self.get_seqlens_int32()
+
     def topk_transform(
         self,
         logits: torch.Tensor,
@@ -315,6 +327,19 @@ class NativeSparseAttnBackend(
         assert model_runner.req_to_token_pool is not None
         self.req_to_token = model_runner.req_to_token_pool.req_to_token
 
+        # [SPARSEPF] plain-576 fp8 rows (KT_FP8_PLAIN_DIM): fp8 dtype but NOT the packed layout
+        self.nsa_kv_cache_dtype_is_fp8_plain = (
+            model_runner.token_to_kv_pool.dtype == torch.float8_e4m3fn
+            and not self.nsa_kv_cache_store_fp8
+        )
+        # [SYNC-DSAB-DENSE] plain-576 fp8 pools cannot feed the sparse-indices
+        # flashmla decode (packed-656 only); decode falls back to the production
+        # dense-fp8 call (fwd_kvcache_mla_fp8) and ignores topk at decode.
+        self._use_dense_fp8_decode = (
+            self.nsa_kv_cache_dtype_is_fp8_plain
+            and model_runner.server_args.nsa_decode_backend == "flashmla_kv"
+        )
+        self._dense_fmla_current = None
         self.use_mha: bool = False
         # Force NSA prefill to use MLA (i.e. disable MHA_ONE_SHOT), controlled by env var.
         self._force_attn_forward_mla: bool = envs.SGLANG_NSA_FORCE_MLA.get()
@@ -782,6 +807,16 @@ class NativeSparseAttnBackend(
                 if self.nsa_decode_impl == "flashmla_kv"
                 else None
             ),
+            # [SYNC-DSAB-DENSE] twin buffer for the dense-fp8 decode plan
+            "dense_flashmla_metadata": (
+                self._compute_dense_flashmla_metadata(
+                    torch.ones(
+                        max_num_tokens, dtype=torch.int32, device=self.device
+                    )
+                )
+                if self._use_dense_fp8_decode
+                else None
+            ),
         }
 
     def init_forward_metadata_capture_cuda_graph(
@@ -831,6 +866,16 @@ class NativeSparseAttnBackend(
                 )
             else:
                 flashmla_metadata = None
+            # [SYNC-DSAB-DENSE] capture-time dense plan (real, unclipped seqlens);
+            # the captured forward reads these buffers, replay copy_'s into them.
+            if self._use_dense_fp8_decode:
+                dense_fmla = self.decode_cuda_graph_metadata[
+                    "dense_flashmla_metadata"
+                ].slice(slice(0, num_tokens + 1))
+                dense_fmla.copy_(
+                    self._compute_dense_flashmla_metadata(cache_seqlens_int32)
+                )
+                self._dense_fmla_current = dense_fmla
         elif forward_mode.is_target_verify() or forward_mode.is_draft_extend(
             include_v2=True
         ):
@@ -1122,6 +1167,20 @@ class NativeSparseAttnBackend(
                     seq_len_q=1,
                 )
             )
+        # [SYNC-DSAB-DENSE] refresh the dense plan in place, sliced to THIS
+        # graph's bs (each captured graph reads views of the shared twin buffer;
+        # a per-capture holder would carry the last-captured width - crash at
+        # mismatched bs).
+        if self._use_dense_fp8_decode and forward_mode.is_decode_or_idle():
+            dense_buf = self.decode_cuda_graph_metadata.get(
+                "dense_flashmla_metadata"
+            )
+            if dense_buf is not None:
+                dense_buf.slice(slice(0, bs + 1)).copy_(
+                    self._compute_dense_flashmla_metadata(
+                        seq_lens[:bs].to(torch.int32)
+                    )
+                )
 
         self.forward_metadata = metadata
 
@@ -1434,13 +1493,26 @@ class NativeSparseAttnBackend(
                         self.forward_metadata.page_table_1_flattened
                     )
                     assert page_table_1_flattened is not None
-                    kv_cache = dequantize_k_cache_paged(
-                        kv_cache, page_table_1_flattened
-                    )
+                    if kv_cache.shape[-1] == 576:  # [SPARSEPF] plain rows
+                        from sglang.srt.layers.attention.nsa.dequant_k_cache import (
+                            dequantize_k_cache_paged_plain,
+                        )
+                        kv_cache = dequantize_k_cache_paged_plain(
+                            kv_cache, page_table_1_flattened
+                        )
+                    else:
+                        kv_cache = dequantize_k_cache_paged(
+                            kv_cache, page_table_1_flattened
+                        )
                 else:
                     kv_cache = _cat([k, k_rope], dim=-1)
                 page_table_1 = topk_indices
 
+            # [SPARSEPF] the sparse kernel is bf16-only; a plain-fp8 pool must have gone
+            # through the ragged dequant above.
+            assert kv_cache.dtype != torch.float8_e4m3fn, (
+                "[SPARSEPF] flashmla_sparse got an fp8 kv_cache - ragged/dequant route not taken"
+            )
             return self._forward_flashmla_sparse(
                 q_all=q_all,
                 kv_cache=kv_cache,
@@ -1560,6 +1632,11 @@ class NativeSparseAttnBackend(
         if self.nsa_decode_impl == "flashmla_sparse":
             if q_rope is not None:
                 q_all = concat_mla_absorb_q_general(q_nope, q_rope)
+            # [SPARSEPF] the sparse kernel is bf16-only; a plain-fp8 pool must have gone
+            # through the ragged dequant above.
+            assert kv_cache.dtype != torch.float8_e4m3fn, (
+                "[SPARSEPF] flashmla_sparse got an fp8 kv_cache - ragged/dequant route not taken"
+            )
             return self._forward_flashmla_sparse(
                 q_all=q_all,
                 kv_cache=kv_cache,
@@ -1707,6 +1784,57 @@ class NativeSparseAttnBackend(
 
         return o
 
+    # [SYNC-DSAB-DENSE] production-mirror dense-fp8 decode (flashmla_backend.py
+    # fp8 branch): plain-576 rows, fp8 q, per-tensor descale, real page table.
+    def _forward_flashmla_kv_dense_fp8(
+        self,
+        q_all: torch.Tensor,
+        kv_cache: torch.Tensor,
+        v_head_dim: int,
+        sm_scale: float,
+        layer,
+        metadata: NSAMetadata,
+    ) -> torch.Tensor:
+        from sgl_kernel.flash_mla import flash_mla_with_kvcache
+        from sglang.srt.layers.quantization.fp8_kernel import scaled_fp8_quant
+
+        if torch.cuda.is_current_stream_capturing():
+            dense = self._dense_fmla_current
+            assert dense is not None, "[SYNC-DSAB-DENSE] no captured dense plan"
+        else:
+            dense = self._compute_dense_flashmla_metadata(
+                metadata.cache_seqlens_int32
+            )
+
+        if layer.k_scale is not None:
+            q_scale = layer.k_scale
+            descale_q = layer.k_scale.reshape(1)
+            descale_k = layer.k_scale.reshape(1)
+        else:
+            q_scale = torch.ones((1,), dtype=torch.float32, device=q_all.device)
+            descale_q = torch.ones((1,), dtype=torch.float32, device=q_all.device)
+            descale_k = torch.ones((1,), dtype=torch.float32, device=q_all.device)
+
+        q_shape = q_all.shape
+        q_fp8_2d, _ = scaled_fp8_quant(q_all.reshape(-1, q_shape[-1]), q_scale)
+        q_fp8 = q_fp8_2d.reshape(q_shape)
+
+        o, _ = flash_mla_with_kvcache(
+            q=q_fp8,
+            k_cache=kv_cache,
+            block_table=metadata.real_page_table,
+            cache_seqlens=metadata.cache_seqlens_int32,
+            head_dim_v=v_head_dim,
+            tile_scheduler_metadata=dense.flashmla_metadata,
+            num_splits=dense.num_splits,
+            softmax_scale=sm_scale,
+            causal=True,
+            descale_q=descale_q,
+            descale_k=descale_k,
+            is_fp8_kvcache=True,
+        )
+        return o
+
     def _forward_flashmla_kv(
         self,
         q_all: torch.Tensor,
@@ -1727,8 +1855,22 @@ class NativeSparseAttnBackend(
         assert self.real_page_size == 64, "only page size 64 is supported"
 
         if not self.nsa_kv_cache_store_fp8:
-            # inefficiently quantize the whole cache
-            kv_cache = quantize_k_cache(kv_cache)
+            if kv_cache.dtype == torch.float8_e4m3fn:
+                # [SYNC-DSAB-DENSE] plain-576 fp8 store: the sparse-indices call
+                # needs packed-656, so run the production dense-fp8 decode instead
+                # (fp8 q + per-tensor descale + real page table + NO indices ->
+                # fwd_kvcache_mla_fp8). topk ignored at decode; sparse powers prefill.
+                return self._forward_flashmla_kv_dense_fp8(
+                    q_all=q_all,
+                    kv_cache=kv_cache,
+                    v_head_dim=v_head_dim,
+                    sm_scale=sm_scale,
+                    layer=layer,
+                    metadata=metadata,
+                )
+            else:
+                # inefficiently quantize the whole cache
+                kv_cache = quantize_k_cache(kv_cache)
 
         indices = page_table_1.unsqueeze(1)
         assert (
@@ -2019,6 +2161,12 @@ class NativeSparseAttnBackend(
         return 1
 
     def set_nsa_prefill_impl(self, forward_batch: Optional[ForwardBatch] = None):
+        # [SPARSEPF-EXTGUARD] per-batch extend flag (upstream v0.5.15 passes forward_mode
+        # into get_topk_transform_method; this older copy records it instead)
+        self._spf_is_extend_batch = bool(
+            forward_batch is not None
+            and forward_batch.forward_mode.is_extend_without_speculative()
+        )
         """
         Decide all attention prefill dispatch strategies for this batch.
         """
@@ -2057,7 +2205,11 @@ class NativeSparseAttnBackend(
             self.use_mha = False
 
         # Set MLA implementation only if not using MHA
-        if not self.use_mha and self.enable_auto_select_prefill_impl:
+        if not self.use_mha and _sparsepf_enabled():  # [SPARSEPF-FORCE]
+            # force the sparse prefill impl; the plain-fp8 pool takes the ragged
+            # dequant route (dim-routed at the call-site)
+            self.nsa_prefill_impl = "flashmla_sparse"
+        elif not self.use_mha and self.enable_auto_select_prefill_impl:
             if self.nsa_kv_cache_store_fp8:
                 if (
                     is_blackwell()
@@ -2072,8 +2224,16 @@ class NativeSparseAttnBackend(
                         return
                 self.nsa_prefill_impl = "flashmla_kv"
             else:
-                # bf16 kv cache
+                # bf16 kv cache (or [SPARSEPF] plain-576 fp8: sparse with ragged dequant)
                 self.nsa_prefill_impl = "flashmla_sparse"
+        if not getattr(self, "_spf_logged", False) and forward_batch is not None:
+            self._spf_logged = True
+            import logging as _spf_logging
+            _spf_logging.getLogger(__name__).info(
+                "[SPARSEPF] prefill dispatch: use_mha=%s impl=%s plain_fp8=%s env=%s",
+                self.use_mha, self.nsa_prefill_impl,
+                self.nsa_kv_cache_dtype_is_fp8_plain, _sparsepf_enabled(),
+            )
 
     def get_topk_transform_method(self) -> TopkTransformMethod:
         """
@@ -2082,8 +2242,18 @@ class NativeSparseAttnBackend(
         """
         if (
             # disable for MTP
-            self.nsa_kv_cache_store_fp8
+            (
+                self.nsa_kv_cache_store_fp8
+                # [SPARSEPF] plain-576 fp8 pool also needs the ragged/dequant route
+                or (_sparsepf_enabled() and self.nsa_kv_cache_dtype_is_fp8_plain)
+            )
             and self.nsa_prefill_impl == "flashmla_sparse"
+            # [SPARSEPF-EXTGUARD] decode batches must stay PAGED (upstream adds the same
+            # forward_mode==EXTEND guard in v0.5.15)
+            # [SYNC-DSAB-DENSE] default False: RAGGED only for a proven extend
+            # batch (upstream v0.5.15 semantics); capture/replay contexts are
+            # decode and must stay PAGED.
+            and getattr(self, "_spf_is_extend_batch", False)
         ):
             topk_transform_method = TopkTransformMethod.RAGGED
         else:
@@ -2097,6 +2267,22 @@ class NativeSparseAttnBackend(
             attn_metadata=self.forward_metadata,
             topk_transform_method=self.get_topk_transform_method(),
             paged_mqa_schedule_metadata=self.forward_metadata.paged_mqa_schedule_metadata,
+        )
+
+    # [SYNC-DSAB-DENSE] dense (no-topk) flashmla plan for the plain-fp8 decode
+    # fallback; mirrors flashmla_backend.py's get_mla_metadata call.
+    def _compute_dense_flashmla_metadata(self, cache_seqlens: torch.Tensor):
+        from sgl_kernel.flash_mla import get_mla_metadata
+
+        flashmla_metadata, num_splits = get_mla_metadata(
+            cache_seqlens,
+            self.num_q_heads,
+            1,
+            is_fp8_kvcache=True,
+        )
+        return NSAFlashMLAMetadata(
+            flashmla_metadata=flashmla_metadata,
+            num_splits=num_splits,
         )
 
     def _compute_flashmla_metadata(self, cache_seqlens: torch.Tensor, seq_len_q: int):
