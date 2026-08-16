@@ -272,6 +272,21 @@ class ModelRunnerKVCacheMixin:
         # Calculate override_kv_cache_dim for FP8 storage for non-trtllm attention backends:
         # kv_lora_rank + scale storage (kv_lora_rank // quant_block_size * 4 bytes) + rope dimension storage
         # Note: rope dimension is stored in original dtype (bf16), not quantized to fp8
+        # === [FP8-PLAIN-DIM] ===
+        # Opt out of the packed NSA fp8 layout (512 fp8 + 16 scale + 128 bf16 rope = 656) and keep
+        # the standard kv_lora_rank + qk_rope_head_dim = 576 row, in fp8. This mirrors the branch a
+        # few lines above that already returns the standard dim for the trtllm NSA backend, so the
+        # unpacked shape is a supported configuration -- just not the default for our backend.
+        #
+        # Needed because GLM-5.2 is a HYBRID: only ~21 of 78 layers carry trained DSA indexers, and
+        # the dense-MLA majority cannot read or write the packed layout (fa3 forward_decode slices
+        # at v_head_dim=512 and views [-1, page, heads, 64]; memory_pool.set_kv_buffer asserts
+        # `not nsa_kv_cache_store_fp8`). With the standard dim, nsa_kv_cache_store_fp8 evaluates
+        # False, those asserts pass, and the slice/view arithmetic is valid again.
+        import os as _fp8_os
+        if kv_cache_dtype == torch.float8_e4m3fn and _fp8_os.environ.get("KT_FP8_PLAIN_DIM") == "1":
+            return kv_cache_dim
+        # === END [FP8-PLAIN-DIM] ===
         if kv_cache_dtype == torch.float8_e4m3fn:
             assert (
                 kv_lora_rank % quant_block_size == 0

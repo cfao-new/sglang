@@ -287,3 +287,17 @@ def _dequantize_k_cache_paged_kernel(
 
 if __name__ == "__main__":
     raise Exception("UT is in quant_k_cache.py")
+
+
+# === [SPARSEPF] plain-576 fp8 rows (KT_FP8_PLAIN_DIM=1) ===
+# Under the plain layout the pool stores kv_lora_rank+rope = 576 fp8_e4m3 values per token,
+# written by a DIRECT CAST (no scales; see patches/fp8kv/patch_fp8_plain_dim.py). Paged dequant
+# is therefore a gather + cast. Returns [num_tokens, 1, 576] bf16, mirroring
+# dequantize_k_cache_paged's output contract.
+def dequantize_k_cache_paged_plain(quant_k_cache, page_table_1_flattened):
+    import torch as _t
+    dim = quant_k_cache.shape[-1]
+    assert dim == 576, f"plain dequant expects 576 rows, got {dim}"
+    flat = quant_k_cache.view(-1, dim)
+    out = flat[page_table_1_flattened].to(_t.bfloat16)
+    return out.view(-1, 1, dim)

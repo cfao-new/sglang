@@ -218,9 +218,20 @@ class DeepseekMHAForwardMixin:
             forward_batch.mha_one_shot
             and sum(forward_batch.extend_prefix_lens_cpu) != 0
         ):
+            # === [FP8-PLAIN-MHA] ===
+            # KT_FP8_PLAIN_DIM=1 (see patch_fp8_plain_dim.py) keeps the fp8 KV pool in the STANDARD
+            # 576 row instead of the packed NSA 656 row. The NSA fp8 fetch below reads
+            # forward_metadata.page_table_1_flattened -- absent on FlashAttentionMetadata -- and
+            # dequantizes assuming the packed layout, so it is both unavailable and wrong here.
+            # The `else` branch fetches from the standard layout and already casts via
+            # `.to(dst_dtype)` on the GATHERED rows only, which is correct for fp8 and cheap.
+            # This mirrors the trtllm carve-out already present in this condition, which exists for
+            # the same reason: trtllm NSA backends also use the unpacked dim.
+            import os as _fp8_os
             if (
                 self.use_nsa
                 and self.kv_cache_dtype == "fp8_e4m3"
+                and _fp8_os.environ.get("KT_FP8_PLAIN_DIM") != "1"
                 and (
                     not get_global_server_args().nsa_decode_backend == "trtllm"
                     or not get_global_server_args().nsa_prefill_backend == "trtllm"
