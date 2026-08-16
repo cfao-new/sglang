@@ -414,3 +414,7 @@ def concat_mla_absorb_q_general(q_nope, q_rope):
         return concat_mla_absorb_q(q_nope, q_rope)
     else:
         return torch.cat([q_nope, q_rope], dim=-1)
+
+
+# [SYNC-V0515] upstream re-export (real home: triton_ops/pad.py, brought with the sync)
+from sglang.srt.layers.attention.triton_ops.pad import seqlens_expand_triton  # noqa: F401,E402

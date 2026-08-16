@@ -157,6 +157,20 @@ class ToolStrictLevel(IntEnum):
 
 
 class Envs:
+    # [SYNC-V0515] upstream v0.5.15 env defs needed by the dsa family
+    # [SYNC-DSAB] v0.5.15 dsa_backend deps
+    SGLANG_MAX_KV_CHUNK_CAPACITY = EnvInt(128 * 1024)
+    SGLANG_SKIP_SOFTMAX_PREFILL_THRESHOLD_SCALE_FACTOR = EnvFloat(None)
+    SGLANG_SKIP_SOFTMAX_DECODE_THRESHOLD_SCALE_FACTOR = EnvFloat(None)
+    SGLANG_DSA_PREFILL_DENSE_ATTN_KV_LEN_THRESHOLD = EnvInt(2048)
+    SGLANG_DISABLE_DSA_INDEXER_FUSION = EnvBool(False)
+    SGLANG_DSA_FUSE_TOPK = EnvBool(True)
+    SGLANG_DSA_HIP_DISABLE_PRESHUFFLE = EnvBool(False)
+    SGLANG_DSA_MQA_LOGITS_FREE_MEM_FRACTION = EnvFloat(0.2)
+    SGLANG_DSA_TOPK_BROADCAST = EnvBool(False)
+    SGLANG_DSA_TOPK_FLASHINFER_DETERMINISTIC = EnvBool(False)
+    SGLANG_DSA_TOPK_FLASHINFER_TIE_BREAK = EnvStr(None)
+    SGLANG_USE_AG_AFTER_QLORA = EnvBool(False)
     # fmt: off
 
     # Model & File Download

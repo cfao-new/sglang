@@ -384,6 +384,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # before dispatching. Typed as Any to avoid importing the DSV4-only class
     # in this base file. See managers/hisparse_coordinator.py.
     hisparse_coordinator: Optional[Any] = None
+    # [SYNC-DSAB] v0.5.15 field (context-parallel metadata; always None at cp_size=1)
+    attn_cp_metadata: Optional[Any] = None
 
     # MiniMax-M3 sparse-attention layers whose K/V cache was written by a fused
     # norm/RoPE/cache-store kernel during this forward pass.

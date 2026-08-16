@@ -42,6 +42,18 @@ class ForwardContext:
 
 _current: Optional[ForwardContext] = None
 
+# [SYNC-V0515] Fallback context for this single-runner fork: the fork's ModelRunner
+# never publishes an ambient per-forward context (upstream's does), so readers brought
+# from v0.5.15 (dsa indexer) resolve against the runner's objects registered once at
+# attention-backend init. Per-call ambient publication, if ever added, takes precedence.
+_fallback: Optional[ForwardContext] = None
+
+
+def register_fallback_context(ctx: ForwardContext) -> None:
+    global _fallback
+    _fallback = ctx
+
+
 
 def set_forward_context(ctx: Optional[ForwardContext]) -> Optional[ForwardContext]:
     """Set the active context; return the previous one for explicit
@@ -56,6 +68,8 @@ def has_forward_context() -> bool:
 
 
 def get_forward_context() -> ForwardContext:
+    if _current is None and _fallback is not None:  # [SYNC-V0515]
+        return _fallback
     assert _current is not None, (
         "no forward context active — call forward_context(...) or set_forward_context(...) "
         "before reading get_forward_context()."

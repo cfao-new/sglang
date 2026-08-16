@@ -1833,6 +1833,26 @@ class NSATokenToKVPool(MLATokenToKVPool):
     def get_index_k_scale_buffer(
         self,
         layer_id: int,
+        seq_len,
+        page_indices: torch.Tensor,
+        seq_len_sum=None,
+        max_seq_len=None,
+    ):
+        # [SYNC-DSAB] v0.5.15 dsa_indexer makes ONE batched ragged call
+        # (seq_len tensor + 2D block tables); the fork accessor is single-request.
+        # The pre-sync nsa_indexer looped exactly like this - same semantics.
+        if torch.is_tensor(seq_len) and page_indices.dim() == 2:
+            ks, ss = [], []
+            for i, sl in enumerate(seq_len.tolist()):
+                k, sc = self._get_index_k_scale_single(layer_id, int(sl), page_indices[i])
+                ks.append(k)
+                ss.append(sc)
+            return torch.cat(ks, dim=0), torch.cat(ss, dim=0)
+        return self._get_index_k_scale_single(layer_id, int(seq_len), page_indices)
+
+    def _get_index_k_scale_single(
+        self,
+        layer_id: int,
         seq_len: int,
         page_indices: torch.Tensor,
     ):
@@ -2460,3 +2480,7 @@ class MiniMaxSparseKVPool(KVCache):
 
     def get_v_head_dim(self):
         return self.main_pool.get_value_buffer(0).shape[-1]
+
+
+# [SYNC-V0515] upstream renamed the pool class; the dsa family isinstance-checks this name.
+DSATokenToKVPool = NSATokenToKVPool

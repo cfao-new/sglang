@@ -1797,6 +1797,21 @@ class ModelRunner(ModelRunnerKVCacheMixin):
         else:
             self.attn_backend = self._get_attention_backend()
 
+        # [SYNC-V0515] publish the runner's backend as the process-wide fallback
+        # forward context (see forward_context.register_fallback_context).
+        from sglang.srt.model_executor.forward_context import (
+            ForwardContext,
+            register_fallback_context,
+        )
+
+        # [SYNC-DSAB] pool attrs: the dsa/ indexer reaches pools via
+        # forward_context.attn_backend.<pool>; some backend classes (legacy
+        # NSA orchestrator) do not cache them. Provide from the runner.
+        for _attr in ("token_to_kv_pool", "req_to_token_pool"):
+            if not hasattr(self.attn_backend, _attr):
+                setattr(self.attn_backend, _attr, getattr(self, _attr))
+        register_fallback_context(ForwardContext(attn_backend=self.attn_backend))
+
     def _get_attention_backend(self, init_new_workspace: bool = False):
         """Init attention kernel backend."""
         draft_attn_backend = self.server_args.speculative_draft_attention_backend

@@ -1518,3 +1518,8 @@ def get_hybrid_layer_ids(
         swa_attention_layer_ids = None
         full_attention_layer_ids = None
     return swa_attention_layer_ids, full_attention_layer_ids
+
+
+# [SYNC-DSAB] v0.5.15 renamed the NSA helpers to DSA; alias for the synced backend.
+is_deepseek_dsa = is_deepseek_nsa
+get_dsa_index_topk = get_nsa_index_topk

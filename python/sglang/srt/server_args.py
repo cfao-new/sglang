@@ -888,6 +888,20 @@ class ServerArgs:
     # For forward hooks
     forward_hooks: Optional[List[dict[str, Any]]] = None
 
+    # [SYNC-DSAB] v0.5.15 dsa_backend reads dsa_*; alias onto the fork's nsa_* fields.
+    @property
+    def dsa_prefill_backend(self):
+        return self.nsa_prefill_backend
+
+    @property
+    def dsa_decode_backend(self):
+        return self.nsa_decode_backend
+
+    @property
+    def dsa_topk_backend(self):
+        import os
+        return os.environ.get("KT_DSA_TOPK_BACKEND", "sgl-kernel")
+
     def __post_init__(self):
         """
         Orchestrates the handling of various server arguments, ensuring proper configuration and validation.

@@ -23,6 +23,12 @@ class HybridAttnBackend(AttentionBackend):
         self.prefill_backend = prefill_backend
         self.decode_backend = decode_backend
         self.data_type = model_runner.kv_cache_dtype
+        # [SYNC-V0515] pool handles + max_context_len on the wrapper: v0.5.15 readers
+        # resolve pools via attn_backend.token_to_kv_pool (both inner backends share them);
+        # max_context_len mirrors upstream #32690.
+        self.token_to_kv_pool = model_runner.token_to_kv_pool
+        self.req_to_token_pool = model_runner.req_to_token_pool
+        self.max_context_len = model_runner.model_config.context_len
 
     def _select_backend(self, forward_mode: ForwardMode) -> AttentionBackend:
         """
