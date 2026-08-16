@@ -6,6 +6,44 @@ This module provides a generic wrapper that enables CPU-GPU expert parallelism
 for any MoE quantization method. It coordinates parallel execution of GPU experts
 (using any quantization method) and CPU experts (using AMX/AVX instructions).
 
+Staging/overlap ("P4") environment variables:
+
+    KT_P4_OVERLAP=1
+        Overlap CPU-side expert weight staging for layer N+1 with GPU compute
+        for layer N during the full-GPU-experts prefill shortcut, using two
+        alternating SharedFullContext slots. KT_FULLCTX_PREBUILD=1 builds both
+        slots at boot instead of the first two layers of the first request.
+        KT_P4_MIN_FREE_GB (default 6.0) is the safety floor before arming.
+
+    KT_P4_REPACK=1
+        Have the CPU-side stager write marlin-final bytes directly (see
+        p4-repack.hpp in the kt-kernel package), skipping the GPU-side
+        postprocess. Required for KT_SKIP_RESIDENT below (it depends on
+        resident and staged bytes being provably identical).
+
+    KT_SKIP_RESIDENT=1 / KT_SKIP_RESIDENT_CHECK=1
+        Skip re-staging experts that are already GPU-resident on a full-GPU
+        prefill pass (they're byte-identical under KT_P4_REPACK) instead of
+        re-streaming all 256 from CPU stores. _CHECK runs a bitwise audit of
+        every resident expert's staged-vs-live bytes; enable when validating
+        a change to the residency selector or the repack path, not in
+        steady-state production.
+
+    KT_P4_AFFINITY_RESTORE (default on)
+        The staging entry points pin the calling thread to a NUMA-local core
+        for the duration of the write; restore the prior affinity mask on
+        every exit path. Leave this on -- see the comment at its wrapper
+        definition for what regressed before it existed.
+
+    KT_STAGE_SLOTS (default 2)
+        Double-buffering depth for the CPU-expert write pipeline.
+
+    KT_DEFER_DISTANCE
+        Distance-k deferred-expert execution lane (see [KT-DEFDIST] in the
+        kt-kernel package). Measured as a net loss on this workload and not
+        wired into any active configuration; kept as a documented negative
+        result, not a knob to reach for.
+
 Diagnostic / escape-hatch environment variables (KT-DEBUG-ONLY; not for prod):
 
     SGLANG_KT_HYBRID_TIMING=1
@@ -56,6 +94,9 @@ _KT_STAGE_SLOTS = int(os.environ.get("KT_STAGE_SLOTS", "2"))
 # [P4-PY] C++ repack-during-write armed => python GPU postprocess must be a no-op
 # (same env as the kt-kernel side; p4_repack_integration.md §7 Step 0).
 _KT_P4_REPACK = os.environ.get("KT_P4_REPACK", "0") == "1"
+# [SKIPRES] resident-expert staging skip (W3): see patches/skipres/patch_skipres.py
+_KT_SKIP_RESIDENT = os.environ.get("KT_SKIP_RESIDENT", "0") == "1"
+_KT_SKIP_RESIDENT_CHECK = os.environ.get("KT_SKIP_RESIDENT_CHECK", "0") == "1"
 _KT_TRANSPOSE_SCRATCH = {}  # (shape,dtype)->preallocated buffer, reused across layers (Lever A)
 
 if is_cuda():
@@ -337,12 +378,13 @@ _SHARED_STAGING_BUFFER = None  # Global shared staging buffer for all MoE layers
 #  R7 SM contention from post_stream repack kernels during compute N:
 #     accepted as minor vs the 32k GEMMs (recon estimate); no mitigation.
 #
-# KNOWN PRE-EXISTING BUG, KEPT ON PURPOSE (separate fix, recon note):
-# _prepare_weight_int4 pins the CALLING thread to the last core via
-# os.sched_setaffinity on every full-GPU layer — on the legacy path that is
-# the MAIN scheduler thread. It is logged once at runtime ([P4-OVERLAP]
-# affinity-bug); under async staging the pin lands on the worker thread,
-# which is harmless.
+# NOTE: _prepare_weight_int4 pins the CALLING thread to a NUMA-local core via
+# os.sched_setaffinity for the duration of each full-GPU-layer write -- on the
+# legacy/synchronous path that is the MAIN scheduler thread. This used to leak
+# (the pin was never released, so the thread issuing every CUDA launch for the
+# rest of the process spent its life on one core -- see KT_P4_AFFINITY_RESTORE
+# in the module docstring). The staging entry points now restore the prior
+# affinity mask on every exit path; the pin itself is intentional and stays.
 import queue as _p4_queue
 import threading as _p4_threading
 
@@ -1399,22 +1441,8 @@ class SharedFullContext:
 
         return all_rank_ptrs
 
-    def _prepare_weight_int4(self, wrapper):
-        # [KT-REINIT] probe 2026-07-11: who (re)initializes expert weights, and when?
-        _rp = globals().setdefault("_KT_REINIT_N", [0])
-        if _rp[0] < 20:
-            _rp[0] += 1
-            try:
-                import sys as _rs, traceback as _rt, time as _rtime
-                _msg = "[KT-REINIT] n=%d t=%s layer=%s stack:\n%s" % (
-                    _rp[0], _rtime.strftime("%H:%M:%S"),
-                    getattr(getattr(self, "layer", None), "layer_id", getattr(self, "layer_idx", "?")),
-                    "".join(_rt.format_stack(limit=14)[:-1]))
-                print(_msg, file=_rs.stderr, flush=True)
-                with open("/tmp/kt_reinit.txt", "a") as _rf:
-                    _rf.write(_msg + "\n")
-            except Exception as _e:
-                print("[KT-REINIT] fail %r" % (_e,), file=__import__("sys").stderr, flush=True)
+    def _prepare_weight_int4(self, wrapper, original_layer=None,
+                             gpu_experts_mask=None, logical_to_gpu_index=None):  # [SKIPRES]
         import os as _os_kb
         _KT_BATCHED = _os_kb.environ.get("KT_BATCHED_REPACK", "0") == "1"
         # [P4-OVERLAP] async staging loads always take the event-pipelined
@@ -1425,6 +1453,25 @@ class SharedFullContext:
         # unchanged, for synchronous loads.
         if _KT_BATCHED and getattr(self, "_p4_async_load", False):
             _KT_BATCHED = False
+        # [SKIPRES] resident-expert skip: GPU-resident experts already hold
+        # marlin-final bytes identical to the kt write stage's output under
+        # KT_P4_REPACK (bitwise-gated live via KT_SKIP_RESIDENT_CHECK before
+        # arming). Copy them device-to-device; pipe only the CPU experts.
+        # Any precondition failure or exception -> legacy full staging.
+        if (_KT_SKIP_RESIDENT and _KT_P4_REPACK  # [SKIPRES-AUDIT2] CHECK now audits the armed path
+                and not _KT_BATCHED
+                and getattr(self, "_subsplit_range", None) is None
+                and original_layer is not None
+                and gpu_experts_mask is not None
+                and logical_to_gpu_index is not None):
+            try:
+                if self._prepare_weight_int4_skipres(
+                        wrapper, original_layer, gpu_experts_mask,
+                        logical_to_gpu_index):
+                    return
+            except Exception:
+                logging.getLogger(__name__).exception(
+                    "[SKIPRES] skip path failed — falling back to legacy full staging")
         """Prepare INT4 Marlin weights by writing from KT, copying to GPU, and postprocessing.
 
         Pipeline: write(e+1) || copy(e) || postprocess(e-1)
@@ -1436,10 +1483,10 @@ class SharedFullContext:
         tp_rank = get_tensor_model_parallel_rank()
         num_cpus = os.cpu_count()
         target_cpu = num_cpus - 1 - tp_rank
-        # [P4-OVERLAP] KNOWN PRE-EXISTING BUG, kept on purpose (separate
-        # fix): sched_setaffinity(0, ...) pins the CALLING thread — on the
+        # sched_setaffinity(0, ...) pins the CALLING thread -- on the
         # legacy/synchronous path that is the MAIN scheduler thread, re-
-        # pinned to the last core on EVERY full-GPU layer.
+        # pinned to the last core on EVERY full-GPU layer. The prior mask is
+        # restored on return (KT_P4_AFFINITY_RESTORE, module docstring).
         # 2026-07-17 MEASURED COLLISION FIX: under async staging BOTH the
         # main thread (pinned by earlier sync loads at boot) and the staging
         # thread land on the SAME last core -> they timeshare one core and
@@ -1449,9 +1496,9 @@ class SharedFullContext:
         if getattr(self, "_p4_async_load", False):
             target_cpu = max(0, num_cpus - 2 - tp_rank)
         _p4_log_once(
-            "affinity-bug", logging.WARNING,
+            "affinity-bug", logging.INFO,
             "[P4-OVERLAP] _prepare_weight_int4 pins the CALLING thread to "
-            "core %s (pre-existing side-effect bug, kept; async staging "
+            "core %s for this write (restored on return; async staging "
             "uses the adjacent core to avoid the measured main-thread "
             "collision)", target_cpu,
         )
@@ -1670,6 +1717,45 @@ class SharedFullContext:
                 "KTPROF INT4 staging: experts=%d loop=%.1fms write_wait=%.1fms copy_wait=%.1fms tail_drain=%.1fms"
                 % (num_experts, _t_loop * 1000, _t_write_wait * 1000, _t_copy_wait * 1000, _t_tail * 1000)
             )
+            # [SKIPRES-CHECK] bitwise audit (audit-only, never changes behavior):
+            # resident experts' staged bytes vs the inference layer's marlin
+            # tensors — the skip's whole equivalence premise. Sync loads only
+            # (main thread, after the device-wide drain above).
+            if (_KT_SKIP_RESIDENT_CHECK and _KT_P4_REPACK
+                    and not getattr(self, "_p4_async_load", False)
+                    and original_layer is not None
+                    and gpu_experts_mask is not None
+                    and logical_to_gpu_index is not None):
+                try:
+                    _bad_e, _bad_bytes, _size_mm = 0, 0, []
+                    _res_ids = [_e for _e in range(num_experts)
+                                if bool(gpu_experts_mask[_e].item())]
+                    for _e in _res_ids:
+                        _g = int(logical_to_gpu_index[_e].item())
+                        _ebad = 0
+                        for _nm in self.WEIGHT_NAMES_INT4:
+                            _sr = getattr(original_layer, _nm)[_g].contiguous()
+                            _ds = getattr(layer, _nm)[_e].contiguous()
+                            _a = _ds.view(torch.uint8).view(-1)
+                            _b = _sr.view(torch.uint8).view(-1)
+                            if _a.numel() != _b.numel():
+                                _size_mm.append((_nm, int(_a.numel()), int(_b.numel())))
+                                _ebad += 1
+                                continue
+                            _n = int((_a != _b).sum().item())
+                            if _n:
+                                _ebad += 1
+                                _bad_bytes += _n
+                        if _ebad:
+                            _bad_e += 1
+                    logging.getLogger(__name__).info(
+                        "[SKIPRES-CHECK] layer=%s residents=%d mismatch_experts=%d "
+                        "bad_bytes=%d size_mismatch=%s",
+                        getattr(original_layer, "layer_id", "?"), len(_res_ids),
+                        _bad_e, _bad_bytes, _size_mm[:4] if _size_mm else "none")
+                except Exception:
+                    logging.getLogger(__name__).exception(
+                        "[SKIPRES-CHECK] audit failed (counts as a gate FAILURE)")
         else:
             # batched postprocess: all experts in one set of ops (collapse GIL dispatch)
             _tail_start = time.perf_counter()
@@ -1704,6 +1790,242 @@ class SharedFullContext:
         # Reshape to final shape
         w13_p.set_(w13_p.view(num_experts, w13_k // 16, w13_n * (num_bits // 2)))
         w2_p.set_(w2_p.view(num_experts, w2_k // 16, w2_n * (num_bits // 2)))
+
+    def _prepare_weight_int4_skipres(self, wrapper, original_layer,
+                                     gpu_experts_mask, logical_to_gpu_index):
+        """[SKIPRES] INT4 staging with GPU-resident experts copied device-to-device.
+
+        Requires _KT_P4_REPACK (slot bytes marlin-final == the inference layer's
+        layout). Non-resident experts go through the kt write pipeline with the
+        fp8 path's SEQUENCE-indexed double buffering (slot = idx % 2, explicit
+        slot pointers), so submit/sync pairing and the slot-reuse copy guard stay
+        exact with arbitrary experts skipped. Postprocess is a structural no-op
+        under repack (marlin-final bytes), so it is omitted entirely.
+        Returns True on success; the caller falls back to legacy on False/raise.
+        """
+        tp_rank = get_tensor_model_parallel_rank()
+        num_cpus = os.cpu_count()
+        target_cpu = num_cpus - 1 - tp_rank
+        if getattr(self, "_p4_async_load", False):
+            target_cpu = max(0, num_cpus - 2 - tp_rank)
+        # Same known pin side-effect as legacy; the [KT-AFFRESTORE] wrapper on
+        # _prepare_weight_int4 (our caller) restores the mask on return.
+        os.sched_setaffinity(0, {target_cpu})
+
+        layer = self.gpu_layer
+        num_bits, packed_factor, group_size, actorder = (
+            self._resolve_int4_quant_params()
+        )
+        num_experts = layer.num_experts
+        device = layer.w13_weight_packed.device
+
+        if actorder != "group":
+            for name in [
+                "w13_weight_g_idx",
+                "w2_weight_g_idx",
+                "w13_g_idx_sort_indices",
+                "w2_g_idx_sort_indices",
+            ]:
+                setattr(
+                    layer,
+                    name,
+                    torch.nn.Parameter(
+                        torch.empty((num_experts, 0), dtype=torch.int32, device=device),
+                        requires_grad=False,
+                    ),
+                )
+
+        weight_infos = []
+        for name in self.WEIGHT_NAMES_INT4:
+            cpu_buf = self.cpu_buffers[name]
+            gpu_t = getattr(layer, name)
+            expert_shape = cpu_buf.shape[1:]
+            gpu_t.set_(gpu_t.view((num_experts,) + expert_shape))
+            weight_infos.append((name, cpu_buf, gpu_t))
+
+        w13_p = layer.w13_weight_packed
+        w2_p = layer.w2_weight_packed
+        w13_k, w13_n = w13_p.shape[1] * packed_factor, w13_p.shape[2]
+        w2_k, w2_n = w2_p.shape[1] * packed_factor, w2_p.shape[2]
+
+        gpu_expert_ids, cpu_expert_ids = [], []
+        for e in range(num_experts):
+            (gpu_expert_ids if bool(gpu_experts_mask[e].item())
+             else cpu_expert_ids).append(e)
+
+        # Byte-size sanity vs the inference layer (once per call, first resident):
+        # a mismatch means the marlin-final premise is broken -> fall back.
+        if gpu_expert_ids:
+            _g0 = int(logical_to_gpu_index[gpu_expert_ids[0]].item())
+            for name, _cb, gpu_t in weight_infos:
+                _sr = getattr(original_layer, name)
+                if (_sr[_g0].numel() * _sr.element_size()
+                        != gpu_t[0].numel() * gpu_t.element_size()):
+                    logging.getLogger(__name__).warning(
+                        "[SKIPRES] byte-size mismatch on %s (%d vs %d) — "
+                        "falling back to legacy", name,
+                        _sr[_g0].numel() * _sr.element_size(),
+                        gpu_t[0].numel() * gpu_t.element_size())
+                    return False
+
+        copy_stream = torch.cuda.Stream(device=device)
+        post_stream = torch.cuda.Stream(device=device)
+        _loop_start = time.perf_counter()
+
+        # --- Phase 1: residents, device-to-device byte copy (marlin-final both
+        # sides), BATCHED to 8 launches total ([SKIPRES v2]: the v1 per-expert
+        # loop's ~104 launches from the staging thread cost ~70-110ms/layer in
+        # driver contention). uint8 views keep it a pure byte move regardless of
+        # dtype. On post_stream so the existing tail drain covers them for both
+        # the sync and async (slot-ready event) completion paths.
+        if gpu_expert_ids:
+            # [SKIPRES v3] zero-allocation form: the resident selector maps the
+            # SORTED logical ids to gpu rows 0..n-1 (A29), so the source rows
+            # are contiguous and no gather temp is needed. v2's index_select
+            # temps (~650 MB/layer on a fresh stream each call) exhausted VRAM
+            # via per-stream allocator caching under a full pool — falsified by
+            # the canonical llm_bench matrix (c2-32k OOM crash, 2026-08-16).
+            _srcs = [int(logical_to_gpu_index[e].item()) for e in gpu_expert_ids]
+            if _srcs != list(range(len(_srcs))):
+                logging.getLogger(__name__).warning(
+                    "[SKIPRES] non-contiguous gpu rows %s... — falling back to "
+                    "legacy", _srcs[:6])
+                return False
+            for name, _cb, gpu_t in weight_infos:
+                if not getattr(original_layer, name).is_contiguous():
+                    logging.getLogger(__name__).warning(
+                        "[SKIPRES] non-contiguous source %s — falling back to "
+                        "legacy", name)
+                    return False
+            _res_cpu = torch.tensor(gpu_expert_ids, dtype=torch.long)
+            with torch.cuda.stream(post_stream):
+                _res_rows = _res_cpu.to(device, non_blocking=True)
+                for name, _cb, gpu_t in weight_infos:
+                    _sfull = getattr(original_layer, name)
+                    _dst8 = gpu_t.view(torch.uint8).view(num_experts, -1)
+                    _src8 = _sfull.view(torch.uint8).view(_sfull.shape[0], -1)
+                    _dst8.index_copy_(0, _res_rows,
+                                      _src8[:len(gpu_expert_ids)])
+
+        # --- Phase 2: CPU experts through the kt write pipeline, sequence slots.
+        events = [torch.cuda.Event() for _ in range(len(cpu_expert_ids))]
+        tp_world_size = get_tensor_model_parallel_world_size()
+        do_write = tp_rank == 0 and wrapper is not None
+        _t_write_wait = 0.0
+        _t_copy_wait = 0.0
+
+        if do_write and cpu_expert_ids:
+            w13_packed_buf = self.cpu_buffers["w13_weight_packed"]
+            w13_scale_buf = self.cpu_buffers["w13_weight_scale"]
+            w2_packed_buf = self.cpu_buffers["w2_weight_packed"]
+            w2_scale_buf = self.cpu_buffers["w2_weight_scale"]
+            w13_packed_expert_nbytes = (
+                w13_packed_buf.numel() // _KT_STAGE_SLOTS * w13_packed_buf.element_size()
+            )
+            w13_scale_expert_nbytes = (
+                w13_scale_buf.numel() // _KT_STAGE_SLOTS * w13_scale_buf.element_size()
+            )
+            w2_packed_expert_nbytes = (
+                w2_packed_buf.numel() // _KT_STAGE_SLOTS * w2_packed_buf.element_size()
+            )
+            w2_scale_expert_nbytes = (
+                w2_scale_buf.numel() // _KT_STAGE_SLOTS * w2_scale_buf.element_size()
+            )
+
+            def submit_write_expert(expert_id, slot):
+                w13_packed_ptrs = [
+                    ptr + slot * w13_packed_expert_nbytes
+                    for ptr in self.all_rank_buffer_ptrs["w13_weight_packed"]
+                ]
+                w13_scale_ptrs = [
+                    ptr + slot * w13_scale_expert_nbytes
+                    for ptr in self.all_rank_buffer_ptrs["w13_weight_scale"]
+                ]
+                w2_packed_ptrs = [
+                    ptr + slot * w2_packed_expert_nbytes
+                    for ptr in self.all_rank_buffer_ptrs["w2_weight_packed"]
+                ]
+                w2_scale_ptrs = [
+                    ptr + slot * w2_scale_expert_nbytes
+                    for ptr in self.all_rank_buffer_ptrs["w2_weight_scale"]
+                ]
+                wrapper.submit_write_weight_scale_to_buffer(
+                    tp_world_size,
+                    expert_id,
+                    w13_packed_ptrs,
+                    w13_scale_ptrs,
+                    w2_packed_ptrs,
+                    w2_scale_ptrs,
+                )
+
+            submit_write_expert(cpu_expert_ids[0], 0)
+
+        for idx, e in enumerate(cpu_expert_ids):
+            slot = idx % _KT_STAGE_SLOTS
+            if do_write:
+                _ts = time.perf_counter()
+                wrapper.sync_write_weight_scale_to_buffer()
+                _t_write_wait += time.perf_counter() - _ts
+                if idx + 1 < len(cpu_expert_ids):
+                    # Before writing to slot (idx+1)%2, ensure the previous copy
+                    # FROM that slot (recorded at idx-1) has completed.
+                    if idx + 1 - _KT_STAGE_SLOTS >= 0:
+                        _ts = time.perf_counter()
+                        events[idx + 1 - _KT_STAGE_SLOTS].synchronize()
+                        _t_copy_wait += time.perf_counter() - _ts
+                    submit_write_expert(cpu_expert_ids[idx + 1],
+                                        (idx + 1) % _KT_STAGE_SLOTS)
+
+            if dist.is_initialized() and not getattr(self, "_p4_async_load", False):
+                dist.barrier(group=get_tp_group().device_group)
+
+            with torch.cuda.stream(copy_stream):
+                for _name, cpu_buf, gpu_t in weight_infos:
+                    gpu_t[e].copy_(cpu_buf[slot], non_blocking=True)
+                events[idx].record(copy_stream)
+
+        _t_loop = time.perf_counter() - _loop_start
+        with torch.cuda.stream(post_stream):
+            if events:
+                post_stream.wait_event(events[-1])
+        _tail_start = time.perf_counter()
+        _p4_ev = getattr(self, "_p4_slot_ready_event", None)
+        if getattr(self, "_p4_async_load", False) and _p4_ev is not None:
+            _p4_ev.record(post_stream)
+            post_stream.synchronize()
+        else:
+            torch.cuda.current_stream(device).wait_stream(post_stream)
+            torch.cuda.synchronize(device)
+        _t_tail = time.perf_counter() - _tail_start
+        logging.getLogger(__name__).info(
+            "[SKIPRES] INT4 staging: residents=%d d2d cpu=%d piped loop=%.1fms "
+            "write_wait=%.1fms copy_wait=%.1fms tail_drain=%.1fms"
+            % (len(gpu_expert_ids), len(cpu_expert_ids), _t_loop * 1000,
+               _t_write_wait * 1000, _t_copy_wait * 1000, _t_tail * 1000)
+        )
+
+        # [SKIPRES-AUDIT2] under CHECK: bitwise-verify the BATCHED resident
+        # copies against the inference layer (validates the copy mechanism, not
+        # just the source equivalence H5 proved). Runs after the tail drain.
+        if _KT_SKIP_RESIDENT_CHECK and gpu_expert_ids:
+            try:
+                _bad = 0
+                for _e in gpu_expert_ids:
+                    _g = int(logical_to_gpu_index[_e].item())
+                    for _nm, _cb, _gt in weight_infos:
+                        _a = _gt[_e].contiguous().view(torch.uint8).view(-1)
+                        _b = getattr(original_layer, _nm)[_g].contiguous().view(torch.uint8).view(-1)
+                        if _a.numel() != _b.numel() or int((_a != _b).sum().item()) != 0:
+                            _bad += 1
+                logging.getLogger(__name__).info(
+                    "[SKIPRES-AUDIT2] residents=%d bad_tensors=%d",
+                    len(gpu_expert_ids), _bad)
+            except Exception:
+                logging.getLogger(__name__).exception(
+                    "[SKIPRES-AUDIT2] audit failed (counts as a gate FAILURE)")
+        w13_p.set_(w13_p.view(num_experts, w13_k // 16, w13_n * (num_bits // 2)))
+        w2_p.set_(w2_p.view(num_experts, w2_k // 16, w2_n * (num_bits // 2)))
+        return True
 
     def _prepare_weight_fp8(self, wrapper, original_layer=None, gpu_experts_mask=None,
                             logical_to_gpu_index=None):
@@ -2305,6 +2627,23 @@ class SharedFullContext:
             gpu_experts_mask: bool tensor [num_experts], True = on GPU (optional)
             logical_to_gpu_index: int tensor [num_experts], maps logical ID to GPU index (optional)
         """
+        # [P3-STAGERETAIN] retention primitive for layer-major staging: if this
+        # slot already holds layer_idx's fully-staged experts, the gpu_layer is
+        # exactly as the previous load left it (apply() never mutates it) - skip
+        # the entire reload. INERT under today's chunk-major ordering (a slot
+        # never sees the same layer twice consecutively); the enabling piece for
+        # the stage-once-per-request arc. Env-gated, default OFF.
+        if (
+            os.environ.get("KT_STAGE_RETAIN", "0") == "1"
+            and getattr(self, "_staged_layer_idx", None) == layer_idx
+        ):
+            if get_tensor_model_parallel_rank() == 0:
+                logger.info(
+                    "[P3-STAGERETAIN] layer %d already staged in this slot - skip",
+                    layer_idx,
+                )
+            return
+        self._staged_layer_idx = None  # invalidate until this load completes
         for name, param in self.original_params.items():
             setattr(self.gpu_layer, name, param)
         for name, buf in self.original_buffers.items():
@@ -2321,8 +2660,18 @@ class SharedFullContext:
         tp_rank = get_tensor_model_parallel_rank()
         t0 = time.perf_counter()
 
-        # Restore raw format before loading new layer's weights
-        self._restore_raw_attrs()
+        # [P0-FIX restore-raw-attrs scope] #62 added this call for the fp8-Marlin path, where a
+        # repack renames _weight_scale_inv -> _weight_scale and changes dtypes. On CT-int4 it is
+        # actively harmful: it re-creates the weight/scale Parameters as torch.empty(...) —
+        # UNINITIALISED memory — while self.original_params (rebound just above) keeps the previous
+        # tensors alive. That (a) leaks a full 256-expert set per staging slot (10.125 GiB across two
+        # slots, matching capture 21.10 vs 10.98 GiB pre-merge) and (b) risks experts computing with
+        # garbage on every full-GPU prefill, which is deterministic once written and cured only by a
+        # restart. int4 needs none of it: the raw shape is already restored allocation-free at the
+        # gpu_t.set_(gpu_t.view(...)) below, and w13/w2_weight_scale are int4's PRIMARY names, not
+        # repack-derived ones. Gated exactly like the sibling _needs_repack hunks from the same merge.
+        if getattr(self, "_is_fp8_quant", False) or getattr(self, "_is_fp8_channel_quant", False):
+            self._restore_raw_attrs()
 
         # Select appropriate prepare_weight method based on quantization type
         # FP8/BF16 methods support GPU expert optimization; INT4 uses full CPU pipeline
@@ -2352,7 +2701,9 @@ class SharedFullContext:
                                       logical_to_gpu_index)
         else:
             # INT4 Marlin format: write(e+1) || copy(e) || postprocess(e-1)
-            self._prepare_weight_int4(wrapper)
+            # [SKIPRES] forward residency info (used only when KT_SKIP_RESIDENT[_CHECK] armed)
+            self._prepare_weight_int4(wrapper, original_layer, gpu_experts_mask,
+                                      logical_to_gpu_index)
 
         # [P4-OVERLAP] async staging: completion is signaled by the slot-ready
         # event recorded after the post_stream drain inside
@@ -2370,6 +2721,8 @@ class SharedFullContext:
                 layer_idx,
                 total_time,
             )
+        # [P3-STAGERETAIN] mark the slot's staged layer (retention key)
+        self._staged_layer_idx = layer_idx
 
 
 def generate_front_loading_masks(
@@ -3236,10 +3589,16 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
         )
 
         layer_max_deferred = self.kt_config.max_deferred_experts_per_token or 0
+        # [KT-DEFDIST] W6c: the last max(1,k) layers run full-immediate so no deferred bundle
+        # dangles past the token (k=0 reproduces the original last-layer-only rule exactly)
+        try:
+            _kt_defdist_lastk = max(1, int(__import__("os").environ.get("KT_DEFER_DISTANCE", "0") or "0"))
+        except ValueError:
+            _kt_defdist_lastk = 1
         if (
             self.kt_config.max_deferred_experts_per_token is not None
             and self.kt_config.num_layers is not None
-            and self.kt_config.layer_idx == self.kt_config.num_layers - 1
+            and self.kt_config.layer_idx >= self.kt_config.num_layers - _kt_defdist_lastk
         ):
             layer_max_deferred = 0
 
@@ -4071,3 +4430,74 @@ from sglang.srt.layers.moe.quant_method_registry import register_moe_quant_wrapp
 register_moe_quant_wrapper(
     "kt_ep", _kt_ep_predicate, _kt_ep_factory, priority=20
 )
+
+
+# ===== [KT-AFFRESTORE] ==========================================================================
+# SharedFullContext._prepare_weight_{int4,fp8,fp8_channel} each call
+# os.sched_setaffinity(0, {target_cpu}) with a ONE-ELEMENT set and never restore the mask. With
+# KT_FULLCTX_PREBUILD=1 those run on the MAIN SCHEDULER THREAD during boot warmup, leaving the thread
+# that issues every CUDA launch and every kt expert submission pinned to 1 of 192 cores forever.
+# That is overlap's 6-8% decode tax (present on BOTH dtypes, invisible to GPU-side profiling).
+# The pin is wanted DURING prep (NUMA locality); it must be released after. try/finally does that.
+import functools as _aff_ft
+import os as _aff_os
+
+_KT_AFF_ON = _aff_os.environ.get("KT_P4_AFFINITY_RESTORE", "1") not in ("0", "false", "False")
+try:
+    _KT_AFF_FULL = set(_aff_os.sched_getaffinity(0))
+except Exception:
+    _KT_AFF_FULL = None
+# If this module is imported on an already-pinned thread, the captured mask would itself be wrong.
+# Fall back to every CPU the machine has.
+if _KT_AFF_FULL is not None and len(_KT_AFF_FULL) <= 2:
+    try:
+        _KT_AFF_FULL = set(range(_aff_os.cpu_count() or 1))
+    except Exception:
+        pass
+_KT_AFF_LOGGED = [False]
+
+
+def _kt_restore_affinity(where=""):
+    """Put the calling thread back on every CPU. No-op when the mask is already full."""
+    if not (_KT_AFF_ON and _KT_AFF_FULL):
+        return
+    try:
+        cur = set(_aff_os.sched_getaffinity(0))
+        if cur == _KT_AFF_FULL:
+            return
+        _aff_os.sched_setaffinity(0, _KT_AFF_FULL)
+        if not _KT_AFF_LOGGED[0]:
+            _KT_AFF_LOGGED[0] = True
+            print("[KT-AFFRESTORE] restored main-thread affinity %d -> %d cpus after %s"
+                  % (len(cur), len(_KT_AFF_FULL), where or "staging"), flush=True)
+    except Exception:
+        pass
+
+
+def _kt_aff_wrap_prepare_methods():
+    """Wrap the three pinning methods so the mask is restored on return, by any path."""
+    wrapped = []
+    for _name in ("_prepare_weight_int4", "_prepare_weight_fp8", "_prepare_weight_fp8_channel"):
+        _fn = getattr(SharedFullContext, _name, None)
+        if _fn is None or getattr(_fn, "_kt_aff_wrapped", False):
+            continue
+
+        def _make(fn):
+            @_aff_ft.wraps(fn)
+            def _wrapped(*args, **kwargs):
+                try:
+                    return fn(*args, **kwargs)
+                finally:
+                    _kt_restore_affinity(fn.__name__)
+            _wrapped._kt_aff_wrapped = True
+            return _wrapped
+
+        setattr(SharedFullContext, _name, _make(_fn))
+        wrapped.append(_name)
+    if wrapped:
+        print("[KT-AFFRESTORE] wrapped %d staging methods: %s"
+              % (len(wrapped), ", ".join(wrapped)), flush=True)
+
+
+_kt_aff_wrap_prepare_methods()
+# ===== [end KT-AFFRESTORE] ======================================================================
