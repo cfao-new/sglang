@@ -3,8 +3,9 @@
 This fork carries the changes we made to serve **GLM-5.2** (Zhipu AI's 1M-context
 MoE model) in production on a single H200-class GPU, with the ~230 of 256 experts
 per layer that don't fit on the GPU streamed from CPU memory. Companion fork:
-[kvcache-ai/ktransformers](https://github.com/kvcache-ai/ktransformers) (the
-`kt-kernel` package this stack depends on for the CPU expert path).
+[cfao-new/ktransformers](https://github.com/cfao-new/ktransformers) (branch
+`kt064-glm52`; the `kt-kernel` package this stack depends on for the CPU
+expert path).
 
 Everything below is live in production, not a benchmark-only branch. Numbers are
 from our own canonical benchmark harness (fixed concurrency/context matrix,
